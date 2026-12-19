@@ -102,6 +102,16 @@ class RAGStore:
     def warmup(self) -> None:
         self.embeddings.embed_query("warm up")
 
+    def health_check(self) -> dict[str, Any]:
+        """Probe the local embedding model and report its state."""
+        try:
+            vec = self.embeddings.embed_query("health check")
+            if vec:
+                return {"dense": "ok", "reason": None}
+            return {"dense": "degraded", "reason": "empty embedding"}
+        except Exception as exc:  # noqa: BLE001
+            return {"dense": "error", "reason": str(exc)[:200]}
+
     def document_count(self) -> int:
         return len(self._collection_metadatas())
 

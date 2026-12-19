@@ -160,6 +160,51 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@application.get("/api/health/deep")
+async def deep_health() -> dict[str, Any]:
+    """Probe the LLM and embedding backends and report their status."""
+    rag_store = get_store()
+    rag_assistant = get_assistant()
+    result: dict[str, Any] = {"status": "ok", "llm": None, "embedding": None}
+
+    try:
+        embedding = await run_in_threadpool(rag_store.health_check)
+    except Exception as exc:  # noqa: BLE001
+        embedding = {"dense": "error", "reason": str(exc)[:200]}
+    result["embedding"] = embedding
+    if embedding.get("dense") not in ("ok", "not_configured", "local"):
+        result["status"] = "degraded"
+
+    if not rag_assistant.configured:
+        result["llm"] = {"status": "not_configured", "reason": None}
+    else:
+        try:
+            import httpx
+
+            url = settings.llm_base_url.rstrip("/") + "/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {settings.llm_api_key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": settings.llm_model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+            }
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                result["llm"] = {"status": "error", "reason": f"HTTP {resp.status_code}"}
+                result["status"] = "degraded"
+            else:
+                result["llm"] = {"status": "ok", "reason": None}
+        except Exception as exc:  # noqa: BLE001
+            result["llm"] = {"status": "error", "reason": str(exc)[:200]}
+            result["status"] = "degraded"
+
+    return result
+
+
 @application.get("/api/status")
 async def status() -> dict[str, Any]:
     rag_store = get_store()

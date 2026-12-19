@@ -134,6 +134,23 @@ class RAGStore:
     def warmup(self) -> None:
         return None
 
+    def health_check(self) -> dict[str, Any]:
+        """Probe the hosted embedding API (if configured) and report its state."""
+        if not self._emb_key:
+            return {"dense": "not_configured", "reason": None}
+        if self._dense_permanently_disabled:
+            return {"dense": "disabled", "reason": "HTTP 401"}
+        now = time.time()
+        if now < self._cooldown_until:
+            return {"dense": "cooldown", "reason": f"HTTP 429 (retry in {int(self._cooldown_until - now)}s)"}
+        try:
+            vecs = self._embed_texts(["health check"])
+            if vecs:
+                return {"dense": "ok", "reason": None}
+            return {"dense": "degraded", "reason": self.dense_disabled_reason}
+        except Exception as exc:  # noqa: BLE001
+            return {"dense": "error", "reason": str(exc)[:200]}
+
     def _embed_texts(self, texts: list[str]) -> list[list[float]] | None:
         if not self._dense_enabled or not texts:
             return None
