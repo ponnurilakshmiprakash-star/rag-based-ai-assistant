@@ -73,11 +73,26 @@ class RAGStore:
         self._indexed_version = -1
         self._entries: list[dict[str, Any]] = []
         self._bm25: BM25Okapi | None = None
+        # Local embeddings are always available; no hosted API to disable.
+        self._dense_enabled = True
+        self._dense_disabled_reason: str | None = None
 
     # ------------------------------------------------------------------ basics
     @property
     def version(self) -> int:
         return self._version
+
+    @property
+    def dense_enabled(self) -> bool:
+        return bool(self._dense_enabled)
+
+    @property
+    def embedding_model(self) -> str:
+        return EMBEDDING_MODEL
+
+    @property
+    def dense_disabled_reason(self) -> str | None:
+        return self._dense_disabled_reason
 
     def _invalidate(self) -> None:
         self._version += 1

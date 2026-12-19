@@ -275,3 +275,22 @@ Use the included `Procfile`. Set the environment variables from `.env.example` i
 ```bash
 gunicorn app.main:app -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT --workers 2 --timeout 120
 ```
+
+### Hosted embeddings (Vercel and other serverless hosts)
+
+On hosts without `chromadb` (such as Vercel's serverless runtime), Asuna runs
+the lite store: BM25 keyword search plus optional hosted embeddings. Set
+`EMBEDDING_API_KEY` (Jina's free tier works) to enable hybrid retrieval;
+without it, retrieval is keyword-only. If the embedding API starts returning
+401 or 429, dense search disables itself and retrieval continues with BM25.
+
+> **License caveat.** Jina's free API key is licensed CC-BY-NC
+> (non-commercial). Replace it with a paid Jina key (or another provider)
+> before a public or commercial launch.
+
+### Docker notes
+
+The Docker image installs `requirements-full.txt`, so it uses the full store
+(Chroma + local `all-MiniLM-L6-v2` embeddings) and already has hybrid
+retrieval built in. The `EMBEDDING_API_KEY` in `.env.production` is not
+needed for Docker; it is there for parity with the serverless deployment.

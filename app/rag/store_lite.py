@@ -76,6 +76,7 @@ class RAGStore:
         self._emb_key = os.getenv("EMBEDDING_API_KEY", "").strip()
         self._emb_model = os.getenv("EMBEDDING_MODEL", "jina-embeddings-v2-base-en").strip()
         self._dense_enabled = bool(self._emb_key)
+        self._dense_disabled_reason: str | None = None
 
         self._lock = threading.RLock()
         self._version = 0
@@ -87,6 +88,20 @@ class RAGStore:
     @property
     def version(self) -> int:
         return self._version
+
+    @property
+    def dense_enabled(self) -> bool:
+        return bool(self._dense_enabled)
+
+    @property
+    def embedding_model(self) -> str:
+        if not self._dense_enabled:
+            return "BM25 keyword search (no embeddings)"
+        return self._emb_model
+
+    @property
+    def dense_disabled_reason(self) -> str | None:
+        return self._dense_disabled_reason
 
     def _invalidate(self) -> None:
         self._version += 1
@@ -106,11 +121,32 @@ class RAGStore:
                     headers={"Authorization": f"Bearer {self._emb_key}", "Content-Type": "application/json"},
                     json={"model": self._emb_model, "input": texts},
                 )
+            # A 401 (bad/expired key) or 429 (rate limit) means dense search
+            # can no longer be relied on. Disable it for the rest of this process
+            # so retrieval falls back to BM25 keyword search instead of failing.
+            if resp.status_code in (401, 429):
+                reason = f"HTTP {resp.status_code}"
+                logger.warning("Embedding API returned %s; disabling dense search (fallback to BM25).", resp.status_code)
+                with self._lock:
+                    self._dense_enabled = False
+                    self._dense_disabled_reason = reason
+                return None
             resp.raise_for_status()
             data = resp.json()
             items = data.get("data", [])
             items.sort(key=lambda x: x.get("index", 0))
             return [[float(v) for v in item["embedding"]] for item in items]
+        except httpx.HTTPStatusError as exc:  # noqa: BLE001
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (401, 429):
+                reason = f"HTTP {status}"
+                logger.warning("Embedding API returned %s; disabling dense search (fallback to BM25).", status)
+                with self._lock:
+                    self._dense_enabled = False
+                    self._dense_disabled_reason = reason
+                return None
+            logger.warning("Embedding call failed: %s", exc)
+            return None
         except Exception as exc:  # noqa: BLE001
             logger.warning("Embedding call failed: %s", exc)
             return None

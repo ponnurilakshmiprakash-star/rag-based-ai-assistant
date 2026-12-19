@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import ROOT_DIR, settings
 from .rag.assistant import RAGAssistant
-from .rag.store import EMBEDDING_MODEL, IngestError, RAGStore
+from .rag.store import IngestError, RAGStore
 
 logger = logging.getLogger("asuna")
 
@@ -165,6 +165,8 @@ async def status() -> dict[str, Any]:
     rag_store = get_store()
     rag_assistant = get_assistant()
     counts = await run_in_threadpool(rag_store.stats)
+    embedding_model = rag_store.embedding_model
+    dense_enabled = rag_store.dense_enabled
     return {
         "app": "Asuna",
         "llm": {
@@ -173,13 +175,15 @@ async def status() -> dict[str, Any]:
             "provider": settings.provider,
             "vision": settings.llm_vision,
         },
-        "embedding_model": EMBEDDING_MODEL,
+        "embedding_model": embedding_model,
+        "dense_enabled": dense_enabled,
+        "dense_disabled_reason": rag_store.dense_disabled_reason,
         "documents": counts["documents"],
         "chunks": counts["chunks"],
         "pages": counts["pages"],
         "retrieval": (
             "Hybrid (semantic + keyword) with reciprocal-rank fusion"
-            if "BM25" not in EMBEDDING_MODEL
+            if dense_enabled
             else "Keyword search (BM25)"
         ),
     }
