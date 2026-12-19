@@ -81,7 +81,6 @@ class RAGStore:
         # 429 (rate limit) uses a temporary cooldown instead of permanent disable.
         self._cooldown_until = 0.0
         self._cooldown_seconds = int(os.getenv("EMBEDDING_COOLDOWN_SECONDS", "60"))
-        self._dense_disabled_reason: str | None = None
 
         self._lock = threading.RLock()
         self._version = 0
@@ -95,7 +94,7 @@ class RAGStore:
         return self._version
 
     @property
-    def _dense_enabled(self) -> bool:
+    def dense_enabled(self) -> bool:
         if not self._emb_key:
             return False
         if self._dense_permanently_disabled:
@@ -105,26 +104,19 @@ class RAGStore:
         return True
 
     @property
-    def dense_enabled(self) -> bool:
-        return self._dense_enabled
-
-    @property
     def embedding_model(self) -> str:
-        if not self._dense_enabled:
+        if not self.dense_enabled:
             return "BM25 keyword search (no embeddings)"
         return self._emb_model
 
     @property
     def dense_disabled_reason(self) -> str | None:
         if self._dense_permanently_disabled:
-            return self._dense_disabled_reason or "HTTP 401"
+            return "HTTP 401"
         if time.time() < self._cooldown_until:
             remaining = int(self._cooldown_until - time.time())
             return f"HTTP 429 (retry in {remaining}s)"
-        # Cooldown expired: drop any stale 429 reason.
-        if self._dense_disabled_reason and self._dense_disabled_reason.startswith("HTTP 429"):
-            self._dense_disabled_reason = None
-        return self._dense_disabled_reason
+        return None
 
     def _invalidate(self) -> None:
         self._version += 1
@@ -152,7 +144,7 @@ class RAGStore:
             return {"dense": "error", "reason": str(exc)[:200]}
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]] | None:
-        if not self._dense_enabled or not texts:
+        if not self.dense_enabled or not texts:
             return None
         try:
             with httpx.Client(timeout=60) as client:
@@ -166,14 +158,12 @@ class RAGStore:
                 logger.warning("Embedding API returned 401; disabling dense search permanently (fallback to BM25).")
                 with self._lock:
                     self._dense_permanently_disabled = True
-                    self._dense_disabled_reason = "HTTP 401"
                 return None
             # 429: rate limit -> temporary cooldown, then retry; do not disable.
             if resp.status_code == 429:
                 logger.warning("Embedding API returned 429; cooling down for %ss (fallback to BM25).", self._cooldown_seconds)
                 with self._lock:
                     self._cooldown_until = time.time() + self._cooldown_seconds
-                    self._dense_disabled_reason = "HTTP 429"
                 return None
             resp.raise_for_status()
             data = resp.json()
@@ -181,19 +171,6 @@ class RAGStore:
             items.sort(key=lambda x: x.get("index", 0))
             return [[float(v) for v in item["embedding"]] for item in items]
         except httpx.HTTPStatusError as exc:  # noqa: BLE001
-            status = exc.response.status_code if exc.response is not None else None
-            if status == 401:
-                logger.warning("Embedding API returned 401; disabling dense search permanently (fallback to BM25).")
-                with self._lock:
-                    self._dense_permanently_disabled = True
-                    self._dense_disabled_reason = "HTTP 401"
-                return None
-            if status == 429:
-                logger.warning("Embedding API returned 429; cooling down for %ss (fallback to BM25).", self._cooldown_seconds)
-                with self._lock:
-                    self._cooldown_until = time.time() + self._cooldown_seconds
-                    self._dense_disabled_reason = "HTTP 429"
-                return None
             logger.warning("Embedding call failed: %s", exc)
             return None
         except Exception as exc:  # noqa: BLE001
@@ -452,7 +429,7 @@ class RAGStore:
         chunks_searched = len(entries)
         docs_searched = len({entry["meta"].get("doc_id") for entry in entries})
         vectors = [c.get("vector") or [] for c in chunks]
-        has_dense = self._dense_enabled and any(v for v in vectors) and bool(query)
+        has_dense = self.dense_enabled and any(v for v in vectors) and bool(query)
         strategy = (
             "Hybrid search: hosted embeddings + keyword (BM25), fused with RRF"
             if has_dense

@@ -172,7 +172,7 @@ async def deep_health() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         embedding = {"dense": "error", "reason": str(exc)[:200]}
     result["embedding"] = embedding
-    if embedding.get("dense") not in ("ok", "not_configured", "local"):
+    if embedding.get("dense") not in ("ok", "not_configured"):
         result["status"] = "degraded"
 
     if not rag_assistant.configured:
