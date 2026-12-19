@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import logging
 import math
+import os
 import re
 import threading
 import uuid
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
@@ -21,7 +23,12 @@ from .text_utils import GENERIC_DOC_WORDS, content_terms, normalize_word, stem, 
 
 logger = logging.getLogger("asuna.store")
 
-EMBEDDING_MODEL = "BM25 keyword search (no embeddings)"
+_dense_possible = bool(os.getenv("EMBEDDING_API_KEY", "").strip())
+EMBEDDING_MODEL = (
+    os.getenv("EMBEDDING_MODEL", "jina-embeddings-v2-base-en").strip()
+    if _dense_possible
+    else "BM25 keyword search (no embeddings)"
+)
 RRF_K = 60
 PAGE_NUMBER_RE = re.compile(r"^(?:page\s+)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?$", re.IGNORECASE)
 HEADER_NUMBER_RE = re.compile(r"\s+\d{1,4}$")
@@ -37,8 +44,19 @@ STOP_FOR_KEYWORDS = GENERIC_DOC_WORDS | {
 }
 
 
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
+
+
 class RAGStore:
-    """In-memory BM25 keyword index (no embeddings, no persistent vector store)."""
+    """In-memory store: BM25 always; hybrid (dense+BM25) when a hosted embedding API is configured."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -53,10 +71,17 @@ class RAGStore:
             length_function=len,
         )
 
+        # Hosted embedding config (optional). Defaults to Jina (free tier with API key).
+        self._emb_base = os.getenv("EMBEDDING_BASE_URL", "https://api.jina.ai/v1").rstrip("/")
+        self._emb_key = os.getenv("EMBEDDING_API_KEY", "").strip()
+        self._emb_model = os.getenv("EMBEDDING_MODEL", "jina-embeddings-v2-base-en").strip()
+        self._dense_enabled = bool(self._emb_key)
+
         self._lock = threading.RLock()
         self._version = 0
         self._indexed_version = -1
         self._chunks: list[dict[str, Any]] = []
+        self._vectors: list[list[float]] = []
         self._entries: list[dict[str, Any]] = []
         self._bm25: BM25Okapi | None = None
 
@@ -71,6 +96,25 @@ class RAGStore:
 
     def warmup(self) -> None:
         return None
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]] | None:
+        if not self._dense_enabled or not texts:
+            return None
+        try:
+            with httpx.Client(timeout=60) as client:
+                resp = client.post(
+                    f"{self._emb_base}/embeddings",
+                    headers={"Authorization": f"Bearer {self._emb_key}", "Content-Type": "application/json"},
+                    json={"model": self._emb_model, "input": texts},
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("data", [])
+            items.sort(key=lambda x: x.get("index", 0))
+            return [[float(v) for v in item["embedding"]] for item in items]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Embedding call failed: %s", exc)
+            return None
 
     def _chunk_meta(self, chunk: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -126,6 +170,7 @@ class RAGStore:
         doc_id = uuid.uuid4().hex[:12]
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+        chunk_texts: list[str] = []
         chunks: list[dict[str, Any]] = []
         chunk_index = 0
         for page_number, page_text in pages:
@@ -148,13 +193,19 @@ class RAGStore:
                         "text": piece,
                     }
                 )
+                chunk_texts.append(piece)
                 chunk_index += 1
 
         if not chunks:
             raise IngestError("This PDF did not produce enough readable text to index.")
 
+        vectors = self._embed_texts(chunk_texts)
+        if vectors is None:
+            vectors = [[] for _ in chunks]
+
         with self._lock:
             self._chunks.extend(chunks)
+            self._vectors.extend(vectors)
             self._invalidate()
 
         logger.info("Indexed %s: %s pages, %s passages", filename, total_pages, len(chunks))
@@ -214,8 +265,12 @@ class RAGStore:
             "text": full_text,
         }
 
+        vecs = self._embed_texts([full_text])
+        vec = vecs[0] if vecs else []
+
         with self._lock:
             self._chunks.append(chunk)
+            self._vectors.append(vec)
             self._invalidate()
 
         logger.info("Indexed image %s (%s characters)", filename, len(full_text))
@@ -250,10 +305,11 @@ class RAGStore:
     def delete_document(self, doc_id: str) -> bool:
         with self._lock:
             before = len(self._chunks)
-            self._chunks = [c for c in self._chunks if c["doc_id"] != doc_id]
+            keep = [i for i, c in enumerate(self._chunks) if c["doc_id"] != doc_id]
+            self._chunks = [self._chunks[i] for i in keep]
+            self._vectors = [self._vectors[i] for i in keep] if len(self._vectors) == before else self._vectors
             if len(self._chunks) == before:
                 return False
-            # remove stored image if any
             try:
                 (self.data_dir / "uploads" / f"{doc_id}.jpg").unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
@@ -302,16 +358,24 @@ class RAGStore:
             self._ensure_index()
             entries = list(self._entries)
             bm25 = self._bm25
+            vectors = list(self._vectors)
+            chunks = list(self._chunks)
 
         if allowed_docs is not None:
             entries = [entry for entry in entries if str(entry["meta"].get("doc_id")) in allowed_docs]
 
         chunks_searched = len(entries)
         docs_searched = len({entry["meta"].get("doc_id") for entry in entries})
+        has_dense = self._dense_enabled and any(v for v in vectors) and bool(query)
+        strategy = (
+            "Hybrid search: hosted embeddings + keyword (BM25), fused with RRF"
+            if has_dense
+            else "Keyword search (BM25)"
+        )
         base_stats = {
             "chunks_searched": chunks_searched,
             "docs_searched": docs_searched,
-            "strategy": "Keyword search (BM25)",
+            "strategy": strategy,
         }
 
         if not query or not entries:
@@ -324,6 +388,28 @@ class RAGStore:
                 candidates[key] = {"key": key, "text": text, "meta": meta}
             return candidates[key]
 
+        # 1) Dense (hosted embeddings) search.
+        if has_dense:
+            qvec = self._embed_texts([query])
+            if qvec:
+                qv = qvec[0]
+                scored: list[tuple[float, int]] = []
+                for idx, (chunk, vec) in enumerate(zip(chunks, vectors)):
+                    if allowed_docs is not None and str(chunk["doc_id"]) not in allowed_docs:
+                        continue
+                    if not vec:
+                        continue
+                    scored.append((_cosine(qv, vec), idx))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                for rank, (sim, idx) in enumerate(scored[: self.settings.fetch_k], start=1):
+                    chunk = chunks[idx]
+                    meta = self._chunk_meta(chunk)
+                    key = chunk["id"]
+                    entry = candidate_for(key, chunk["text"], meta)
+                    entry["dense_rank"] = rank
+                    entry["dense_sim"] = max(0.0, float(sim))
+
+        # 2) Keyword search through BM25.
         keyword_ranked: list[tuple[float, dict[str, Any]]] = []
         query_tokens = tokenize(query, stem_words=True)
         if bm25 is not None and query_tokens:
@@ -338,7 +424,7 @@ class RAGStore:
                     keyword_ranked.append((float(score), entry))
                 keyword_ranked.sort(key=lambda pair: pair[0], reverse=True)
             except Exception:  # noqa: BLE001
-                logger.exception("Keyword search failed")
+                logger.exception("Keyword search failed; continuing with semantic search only")
 
         keyword_ranked = keyword_ranked[: max(8, self.settings.fetch_k // 2)]
         top_keyword_score = keyword_ranked[0][0] if keyword_ranked else 0.0
@@ -351,15 +437,22 @@ class RAGStore:
             entry_terms = set(tokenize(entry["text"], stem_words=True))
             candidate["kw_coverage"] = len(query_term_set & entry_terms) / max(1, len(query_term_set))
 
+        # 3) Reciprocal-rank fusion.
         for candidate in candidates.values():
-            candidate["rrf"] = 1.0 / (RRF_K + candidate.get("kw_rank", 999))
+            fused = 0.0
+            if "dense_rank" in candidate:
+                fused += 1.0 / (RRF_K + candidate["dense_rank"])
+            if "kw_rank" in candidate:
+                fused += 1.0 / (RRF_K + candidate["kw_rank"])
+            candidate["rrf"] = fused
 
         ranked = sorted(
             candidates.values(),
-            key=lambda item: (item.get("rrf", 0.0), item.get("kw_score", 0.0)),
+            key=lambda item: (item["rrf"], item.get("dense_sim", 0.0), item.get("kw_score", 0.0)),
             reverse=True,
         )
 
+        # 4) Pick a diverse top-k.
         top_k = self.settings.top_k
         doc_count = max(1, docs_searched)
         per_doc_cap = top_k if doc_count == 1 else 2
@@ -389,8 +482,14 @@ class RAGStore:
         sources: list[dict[str, Any]] = []
         for number, candidate in enumerate(selected, start=1):
             meta = candidate["meta"]
-            kw_relative = candidate.get("kw_relative", 0.0)
-            relevance_pct = min(0.65, 0.25 + 0.4 * kw_relative)
+            has_dense_hit = "dense_rank" in candidate
+            has_keyword = "kw_rank" in candidate
+            match_type = "hybrid" if (has_dense_hit and has_keyword) else ("semantic" if has_dense_hit else "keyword")
+            relevance = round(candidate.get("dense_sim", 0.0), 4) if has_dense_hit else 0.0
+            if has_dense_hit:
+                relevance_pct = relevance
+            else:
+                relevance_pct = min(0.65, 0.25 + 0.4 * candidate.get("kw_relative", 0.0))
             sources.append(
                 {
                     "n": number,
@@ -399,11 +498,11 @@ class RAGStore:
                     "filename": str(meta.get("filename") or "Untitled.pdf"),
                     "page": int(meta.get("page") or 1),
                     "text": candidate["text"],
-                    "relevance": 0.0,
+                    "relevance": relevance,
                     "relevance_pct": round(max(0.05, min(1.0, relevance_pct)) * 100),
                     "match_score": round(candidate["rrf"] / max_rrf, 3) if max_rrf else 0.0,
-                    "match": "keyword",
-                    "keyword_coverage": round(candidate.get("kw_coverage", 0.0), 3),
+                    "match": match_type,
+                    "keyword_coverage": round(candidate.get("kw_coverage", 0.0), 3) if has_keyword else 0.0,
                     "kind": str(meta.get("kind") or "pdf"),
                     "image_url": str(meta.get("image_url") or ""),
                 }
@@ -414,10 +513,10 @@ class RAGStore:
             "passages_selected": len(sources),
             "candidates_found": len(ranked),
         }
-        return sources, self._confidence(sources), stats
+        return sources, self._confidence(sources, has_dense), stats
 
     @staticmethod
-    def _confidence(sources: list[dict[str, Any]]) -> dict[str, Any]:
+    def _confidence(sources: list[dict[str, Any]], has_dense: bool) -> dict[str, Any]:
         if not sources:
             return {
                 "level": "none",
@@ -426,29 +525,40 @@ class RAGStore:
                 "top_relevance": 0.0,
                 "note": "No passage in your library matched this question.",
             }
+        top_dense = max(float(source.get("relevance") or 0.0) for source in sources)
         keyword_coverage = max(float(source.get("keyword_coverage") or 0.0) for source in sources)
-        score = min(0.64, 0.34 + 0.30 * keyword_coverage) if keyword_coverage > 0 else 0.0
+        keyword_signal = min(0.64, 0.34 + 0.30 * keyword_coverage) if keyword_coverage > 0 else 0.0
+        score = max(top_dense, keyword_signal) if has_dense else keyword_signal
+        keyword_driver = (not has_dense) or (keyword_signal > top_dense)
         if score >= 0.54:
             return {
                 "level": "high",
                 "label": "Strong grounding",
                 "score": round(score, 3),
-                "top_relevance": 0.0,
-                "note": "Exact terms from your question appear in the best passages. Open the citations to confirm.",
+                "top_relevance": round(top_dense, 3),
+                "note": (
+                    "Exact terms from your question appear in the best passages. Open the citations to confirm."
+                    if keyword_driver
+                    else "The best passages match this question closely. Open the citations to confirm."
+                ),
             }
         if score >= 0.36:
             return {
                 "level": "medium",
                 "label": "Moderate grounding",
                 "score": round(score, 3),
-                "top_relevance": 0.0,
-                "note": "Some terms from your question appear in the passages, but read the evidence before you rely on the answer.",
+                "top_relevance": round(top_dense, 3),
+                "note": (
+                    "Some terms from your question appear in the passages, but read the evidence before you rely on the answer."
+                    if keyword_driver
+                    else "The passages are related, but read the evidence before you rely on the answer."
+                ),
             }
         return {
             "level": "low",
             "label": "Thin grounding",
             "score": round(score, 3),
-            "top_relevance": 0.0,
+            "top_relevance": round(top_dense, 3),
             "note": "The match is weak. Rephrase the question or add a PDF that covers this topic.",
         }
 
