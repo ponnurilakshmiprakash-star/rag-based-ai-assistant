@@ -9,7 +9,6 @@
     "LLM_BASE_URL": "https://noble-walls-else-candy.trycloudflare.com/v1",
     "LLM_MODEL": "auto/coding:free",
     "LLM_VISION": "false",
-    "EMBEDDING_API_KEY": "",
     "EMBEDDING_BASE_URL": "https://api.jina.ai/v1",
     "EMBEDDING_MODEL": "jina-embeddings-v2-base-en"
   }
