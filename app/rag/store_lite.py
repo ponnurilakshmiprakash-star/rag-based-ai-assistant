@@ -6,6 +6,7 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -75,7 +76,11 @@ class RAGStore:
         self._emb_base = os.getenv("EMBEDDING_BASE_URL", "https://api.jina.ai/v1").rstrip("/")
         self._emb_key = os.getenv("EMBEDDING_API_KEY", "").strip()
         self._emb_model = os.getenv("EMBEDDING_MODEL", "jina-embeddings-v2-base-en").strip()
-        self._dense_enabled = bool(self._emb_key)
+        # 401 (bad/expired key) disables dense search for the whole process.
+        self._dense_permanently_disabled = False
+        # 429 (rate limit) uses a temporary cooldown instead of permanent disable.
+        self._cooldown_until = 0.0
+        self._cooldown_seconds = int(os.getenv("EMBEDDING_COOLDOWN_SECONDS", "60"))
         self._dense_disabled_reason: str | None = None
 
         self._lock = threading.RLock()
@@ -90,8 +95,18 @@ class RAGStore:
         return self._version
 
     @property
+    def _dense_enabled(self) -> bool:
+        if not self._emb_key:
+            return False
+        if self._dense_permanently_disabled:
+            return False
+        if time.time() < self._cooldown_until:
+            return False
+        return True
+
+    @property
     def dense_enabled(self) -> bool:
-        return bool(self._dense_enabled)
+        return self._dense_enabled
 
     @property
     def embedding_model(self) -> str:
@@ -101,6 +116,14 @@ class RAGStore:
 
     @property
     def dense_disabled_reason(self) -> str | None:
+        if self._dense_permanently_disabled:
+            return self._dense_disabled_reason or "HTTP 401"
+        if time.time() < self._cooldown_until:
+            remaining = int(self._cooldown_until - time.time())
+            return f"HTTP 429 (retry in {remaining}s)"
+        # Cooldown expired: drop any stale 429 reason.
+        if self._dense_disabled_reason and self._dense_disabled_reason.startswith("HTTP 429"):
+            self._dense_disabled_reason = None
         return self._dense_disabled_reason
 
     def _invalidate(self) -> None:
@@ -121,15 +144,19 @@ class RAGStore:
                     headers={"Authorization": f"Bearer {self._emb_key}", "Content-Type": "application/json"},
                     json={"model": self._emb_model, "input": texts},
                 )
-            # A 401 (bad/expired key) or 429 (rate limit) means dense search
-            # can no longer be relied on. Disable it for the rest of this process
-            # so retrieval falls back to BM25 keyword search instead of failing.
-            if resp.status_code in (401, 429):
-                reason = f"HTTP {resp.status_code}"
-                logger.warning("Embedding API returned %s; disabling dense search (fallback to BM25).", resp.status_code)
+            # 401: bad/expired key -> disable dense search for the whole process.
+            if resp.status_code == 401:
+                logger.warning("Embedding API returned 401; disabling dense search permanently (fallback to BM25).")
                 with self._lock:
-                    self._dense_enabled = False
-                    self._dense_disabled_reason = reason
+                    self._dense_permanently_disabled = True
+                    self._dense_disabled_reason = "HTTP 401"
+                return None
+            # 429: rate limit -> temporary cooldown, then retry; do not disable.
+            if resp.status_code == 429:
+                logger.warning("Embedding API returned 429; cooling down for %ss (fallback to BM25).", self._cooldown_seconds)
+                with self._lock:
+                    self._cooldown_until = time.time() + self._cooldown_seconds
+                    self._dense_disabled_reason = "HTTP 429"
                 return None
             resp.raise_for_status()
             data = resp.json()
@@ -138,12 +165,17 @@ class RAGStore:
             return [[float(v) for v in item["embedding"]] for item in items]
         except httpx.HTTPStatusError as exc:  # noqa: BLE001
             status = exc.response.status_code if exc.response is not None else None
-            if status in (401, 429):
-                reason = f"HTTP {status}"
-                logger.warning("Embedding API returned %s; disabling dense search (fallback to BM25).", status)
+            if status == 401:
+                logger.warning("Embedding API returned 401; disabling dense search permanently (fallback to BM25).")
                 with self._lock:
-                    self._dense_enabled = False
-                    self._dense_disabled_reason = reason
+                    self._dense_permanently_disabled = True
+                    self._dense_disabled_reason = "HTTP 401"
+                return None
+            if status == 429:
+                logger.warning("Embedding API returned 429; cooling down for %ss (fallback to BM25).", self._cooldown_seconds)
+                with self._lock:
+                    self._cooldown_until = time.time() + self._cooldown_seconds
+                    self._dense_disabled_reason = "HTTP 429"
                 return None
             logger.warning("Embedding call failed: %s", exc)
             return None
