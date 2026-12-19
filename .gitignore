@@ -26,3 +26,5 @@ Thumbs.db
 # Chat attachments / tooling
 .cloud-attachments/
 .freebuff/
+
+.vercel

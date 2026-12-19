@@ -53,6 +53,13 @@ async def lifespan(_: FastAPI):
         await run_in_threadpool(store.warmup)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Embedding warm-up failed: %s", exc)
+    # Auto-load the bundled demo guide on stateless hosts (e.g. Vercel) so the
+    # desk is never empty on a cold start.
+    try:
+        if store.document_count() == 0 and SAMPLE_PDF.is_file():
+            await run_in_threadpool(store.ingest_pdf, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auto-loading sample document failed: %s", exc)
     logger.info(
         "Asuna ready | answer model: %s | provider: %s | documents: %s",
         settings.display_model,
@@ -170,7 +177,11 @@ async def status() -> dict[str, Any]:
         "documents": counts["documents"],
         "chunks": counts["chunks"],
         "pages": counts["pages"],
-        "retrieval": "Hybrid (semantic + keyword) with reciprocal-rank fusion",
+        "retrieval": (
+            "Hybrid (semantic + keyword) with reciprocal-rank fusion"
+            if "BM25" not in EMBEDDING_MODEL
+            else "Keyword search (BM25)"
+        ),
     }
 
 

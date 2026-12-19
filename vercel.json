@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "routes": [
+    { "src": "/(.*)", "dest": "/api/index.py" }
+  ],
+  "env": {
+    "DATA_DIR": "/tmp/asuna-data",
+    "LLM_API_KEY": "sk-300e56ffbc958529-65adf8-35fde02a",
+    "LLM_BASE_URL": "https://noble-walls-else-candy.trycloudflare.com/v1",
+    "LLM_MODEL": "auto/coding:free",
+    "LLM_VISION": "false"
+  }
+}
