@@ -56,6 +56,10 @@ class Settings:
             return "Offline extractive preview"
         if "bytepluses.com" in self.llm_base_url:
             return "BytePlus ModelArk"
+        if "openrouter.ai" in self.llm_base_url:
+            return "OpenRouter"
+        if "generativelanguage.googleapis.com" in self.llm_base_url:
+            return "Google AI Studio"
         if not self.llm_base_url:
             return "OpenAI"
         return urlparse(self.llm_base_url).netloc or "Custom endpoint"
