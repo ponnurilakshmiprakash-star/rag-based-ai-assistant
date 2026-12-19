@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#12202d" />
+  <meta name="description" content="Asuna is a reading desk for your PDFs: ask questions in your own words and get answers tied to the exact passages behind them." />
+  <title>Asuna — Ask your PDFs. See the evidence.</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400;1,9..144,500&family=JetBrains+Mono:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23b8431f'/%3E%3Ctext x='32' y='45' font-family='Georgia,serif' font-size='40' text-anchor='middle' fill='%23fbf3e6'%3EA%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Icon sprite -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8c0-.4.3-.8.8-.8h4.4c.5 0 .8.4.8.8V7M6.5 7l.8 11.2c.1.9.8 1.8 1.9 1.8h5.6c1.1 0 1.8-.9 1.9-1.8L17.5 7M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></symbol>
+    <symbol id="i-quote" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m0 0l-6 6m6-6l6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.6" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m0 0l-5.5-5.5M19 12l-5.5 5.5"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-2-1.5-4.5-2-8-2v14c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4c-3.5 0-6 .5-8 2zM12 6v14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/><path d="M9 12l2.2 2.2L15.5 10"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.2"/></symbol>
+    <symbol id="i-attach" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 22v-3"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-4 4-3-3-4 4"/></symbol>
+  </svg>
+
+  <div class="app-shell" id="app">
+    <!-- Library rail -->
+    <aside class="library" id="library" aria-label="Document library">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"><span>A</span></div>
+        <div class="brand-copy">
+          <span class="brand-name">Asuna</span>
+          <span class="brand-sub">AI reading desk</span>
+        </div>
+        <button type="button" class="icon-btn drawer-close" id="closeLibrary" aria-label="Close library">
+          <svg><use href="#i-close"/></svg>
+        </button>
+      </div>
+
+      <div class="library-body">
+        <div class="thread-section">
+          <div class="section-head">
+            <span class="eyebrow on-dark">Chats</span>
+            <span class="count-pill" id="threadCount">1 chat</span>
+          </div>
+          <div class="thread-list" id="threadList" aria-live="polite"></div>
+        </div>
+        <div class="section-head">
+          <span class="eyebrow on-dark">Your library</span>
+          <span class="count-pill" id="docCount">0 docs</span>
+        </div>
+
+        <button type="button" class="btn btn-accent btn-block" id="addFilesBtn">
+          <svg><use href="#i-plus"/></svg>
+          Add PDFs
+        </button>
+
+        <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload PDF files">
+          <svg class="drop-icon" aria-hidden="true"><use href="#i-upload"/></svg>
+          <div>
+            <strong>Drop PDFs here</strong>
+            <span>or click to browse · up to 5 at once</span>
+          </div>
+        </div>
+
+        <div class="upload-progress" id="uploadProgress" hidden role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="uploadText">Reading your PDFs…</span>
+          <div class="progress-track" aria-hidden="true"><span></span></div>
+        </div>
+
+        <div class="list-head">
+          <span>Documents</span>
+          <span id="chunkSummary">0 passages</span>
+        </div>
+        <div class="doc-list" id="docList" aria-live="polite"></div>
+      </div>
+
+      <div class="library-foot">
+        <div class="model-badge" id="modelBadge" data-state="loading">
+          <span class="status-dot" id="modelDot" aria-hidden="true"></span>
+          <div class="model-copy">
+            <span class="model-label" id="modelLabel">Connecting…</span>
+            <span class="model-name" id="modelName">Checking the desk</span>
+          </div>
+        </div>
+        <p class="foot-note">Embeddings run on this machine. Every answer stays tied to your PDFs.</p>
+      </div>
+    </aside>
+
+    <!-- Reading room -->
+    <main class="desk">
+      <header class="topbar">
+        <button type="button" class="icon-btn drawer-open" id="openLibrary" aria-label="Open library">
+          <svg><use href="#i-menu"/></svg>
+        </button>
+        <div class="topbar-title">
+          <span class="eyebrow">Reading room</span>
+          <h1 id="deskTitle">Empty desk</h1>
+        </div>
+        <div class="topbar-actions">
+          <div class="segmented" id="modeSwitch" role="group" aria-label="Answer depth">
+            <button type="button" data-mode="concise" aria-pressed="false" title="Two to four tight sentences">Brief</button>
+            <button type="button" data-mode="balanced" class="active" aria-pressed="true" title="A direct answer plus key details">Balanced</button>
+            <button type="button" data-mode="deep" aria-pressed="false" title="A structured, in-depth answer">Deep dive</button>
+          </div>
+          <button type="button" class="btn btn-ghost" id="autoReadBtn" aria-pressed="false" title="Read answers aloud">Read: off</button>
+          <button type="button" class="btn btn-ghost" id="newChatBtn" aria-label="Start a new thread" title="Start a new thread">
+            <svg><use href="#i-plus"/></svg><span>New thread</span>
+          </button>
+          <button type="button" class="btn btn-ghost evidence-toggle" id="openEvidence" aria-label="Open evidence panel">
+            <svg><use href="#i-quote"/></svg><span>Evidence</span><span class="evidence-count" id="evidenceCount" hidden>0</span>
+          </button>
+        </div>
+      </header>
+
+      <section class="chat-scroll" id="chatScroll" aria-label="Conversation">
+        <div class="empty-state" id="emptyState"></div>
+        <div class="messages" id="messages" aria-live="polite" aria-relevant="additions text"></div>
+      </section>
+
+      <footer class="composer-wrap">
+        <div class="attachment-chips" id="attachmentChips" hidden></div>
+        <form class="composer" id="composer" autocomplete="off">
+          <label class="sr-only" for="questionInput">Ask a question about your documents</label>
+          <textarea id="questionInput" rows="1" maxlength="4000" placeholder="Ask Asuna about your documents…" enterkeyhint="send"></textarea>
+          <div class="composer-side">
+            <button type="button" class="icon-btn" id="attachBtn" aria-label="Attach files to this question" title="Attach files">
+              <svg><use href="#i-attach"/></svg>
+            </button>
+            <button type="button" class="icon-btn" id="micBtn" aria-label="Use voice input" title="Voice input">
+              <svg><use href="#i-mic"/></svg>
+            </button>
+            <span class="kbd-hint">Enter to send</span>
+            <button type="submit" class="send-btn" id="sendBtn" aria-label="Send question" title="Send question">
+              <svg><use href="#i-send"/></svg>
+            </button>
+            <button type="button" class="send-btn stop" id="stopBtn" aria-label="Stop answer" title="Stop answer" hidden>
+              <svg><use href="#i-stop"/></svg>
+            </button>
+          </div>
+        </form>
+        <p class="composer-note" id="composerNote">Answers cite your PDFs like [1] and [2]. Click a citation to open the exact passage.</p>
+      </footer>
+    </main>
+
+    <!-- Evidence rail -->
+    <aside class="evidence" id="evidence" aria-label="Evidence trail">
+      <header class="evidence-head">
+        <div>
+          <span class="eyebrow">Evidence trail</span>
+          <h2 id="evidenceTitle">Sources for this answer</h2>
+        </div>
+        <button type="button" class="icon-btn drawer-close" id="closeEvidence" aria-label="Close evidence">
+          <svg><use href="#i-close"/></svg>
+        </button>
+      </header>
+      <div class="evidence-scroll" id="evidenceScroll">
+        <div class="confidence-card" id="confidenceCard" data-level="none" aria-live="polite"></div>
+        <div class="stats-row" id="statsRow" hidden></div>
+        <div class="evidence-list" id="evidenceList"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Mobile scrim -->
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- Full-screen drop target -->
+  <div class="drop-overlay" id="dropOverlay" hidden aria-hidden="true">
+    <div class="drop-overlay-card">
+      <svg><use href="#i-upload"/></svg>
+      <strong>Drop PDFs to add them</strong>
+      <span>Text is extracted and indexed on this machine.</span>
+    </div>
+  </div>
+
+  <!-- Delete confirmation -->
+  <div class="modal-layer" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card">
+      <h3 id="modalTitle">Remove this document?</h3>
+      <p id="modalText"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="modalCancel" data-close-modal>Keep it</button>
+        <button type="button" class="btn btn-danger" id="modalConfirm">Remove document</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightbox -->
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+    <button type="button" class="lightbox-close" id="lightboxClose" aria-label="Close image preview">&times;</button>
+    <img id="lightboxImage" alt="" />
+  </div>
+
+  <!-- Toasts -->
+  <div class="toast-stack" id="toastStack" role="status" aria-live="polite"></div>
+
+  <input type="file" id="fileInput" accept="application/pdf,.pdf,image/*" multiple hidden />
+  <input type="file" id="attachInput" accept="application/pdf,.pdf,image/*" multiple hidden />
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

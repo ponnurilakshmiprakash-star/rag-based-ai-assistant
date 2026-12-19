@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Literal
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from .config import ROOT_DIR, settings
+from .rag.assistant import RAGAssistant
+from .rag.store import EMBEDDING_MODEL, IngestError, RAGStore
+
+logger = logging.getLogger("asuna")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+SAMPLE_PDF = ROOT_DIR / "sample_docs" / "the-quiet-hours.pdf"
+CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+
+store: RAGStore | None = None
+assistant: RAGAssistant | None = None
+
+
+def get_store() -> RAGStore:
+    if store is None:  # pragma: no cover - only before startup
+        raise RuntimeError("The document store is not ready yet.")
+    return store
+
+
+def get_assistant() -> RAGAssistant:
+    if assistant is None:  # pragma: no cover - only before startup
+        raise RuntimeError("The assistant is not ready yet.")
+    return assistant
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global store, assistant
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    store = RAGStore(settings)
+    assistant = RAGAssistant(settings)
+    try:
+        await run_in_threadpool(store.warmup)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Embedding warm-up failed: %s", exc)
+    logger.info(
+        "Asuna ready | answer model: %s | provider: %s | documents: %s",
+        settings.display_model,
+        settings.provider,
+        store.document_count(),
+    )
+    yield
+
+
+application = FastAPI(
+    title="Asuna",
+    description="A grounded reading desk for PDFs: hybrid retrieval, cited answers, visible evidence.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+# Standard entry point for `uvicorn app.main:app`.
+app = application
+
+# Optional basic auth: set BASIC_AUTH_USER and BASIC_AUTH_PASSWORD in .env.
+_BASIC_USER = os.getenv("BASIC_AUTH_USER", "").strip()
+_BASIC_PASSWORD = os.getenv("BASIC_AUTH_PASSWORD", "").strip()
+
+
+@application.middleware("http")
+async def basic_auth_middleware(request: Request, call_next):
+    if request.url.path == "/api/health":
+        return await call_next(request)
+    if _BASIC_USER and _BASIC_PASSWORD:
+        header = request.headers.get("authorization", "")
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:]).decode("utf-8")
+                user, password = decoded.split(":", 1)
+            except Exception:  # noqa: BLE001
+                user = password = ""
+            if secrets.compare_digest(user, _BASIC_USER) and secrets.compare_digest(password, _BASIC_PASSWORD):
+                return await call_next(request)
+        return JSONResponse(
+            {"detail": "Unauthorized"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Asuna"'},
+        )
+    return await call_next(request)
+
+
+# --------------------------------------------------------------------- schemas
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(default="", max_length=12000)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    mode: Literal["concise", "balanced", "deep"] = "balanced"
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    doc_ids: list[str] | None = Field(default=None, max_length=100)
+
+
+# --------------------------------------------------------------------- helpers
+def sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def cited_ids(answer: str, max_source: int) -> list[int]:
+    cited: set[int] = set()
+    for match in CITE_RE.finditer(answer or ""):
+        for piece in re.split(r"\s*,\s*", match.group(1)):
+            if piece.isdigit():
+                number = int(piece)
+                if 1 <= number <= max_source:
+                    cited.add(number)
+    return sorted(cited)
+
+
+def friendly_llm_error(error: Exception) -> str:
+    text = str(error)
+    lowered = text.lower()
+    if any(token in lowered for token in ("401", "invalid api key", "incorrect api key", "authentication", "unauthorized")):
+        return "The answer model rejected the API key. Check LLM_API_KEY in .env, then restart the server. Showing an extractive preview instead."
+    if "404" in lowered or ("model" in lowered and "not found" in lowered):
+        return "The configured model was not found. Check LLM_MODEL and LLM_BASE_URL in .env. Showing an extractive preview instead."
+    if any(token in lowered for token in ("429", "rate limit", "quota", "insufficient")):
+        return "The answer model is rate-limited or out of quota right now. Showing an extractive preview instead."
+    if any(token in lowered for token in ("timeout", "timed out", "connection", "connect", "network", "dns")):
+        return "The answer model could not be reached. Check your connection and LLM_BASE_URL. Showing an extractive preview instead."
+    return "The answer model failed. Showing an extractive preview instead."
+
+
+async def stream_words(text: str) -> AsyncIterator[str]:
+    for piece in re.findall(r"\S+\s*", text):
+        await asyncio.sleep(0.008)
+        yield piece
+
+
+# ---------------------------------------------------------------------- routes
+@application.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@application.get("/api/status")
+async def status() -> dict[str, Any]:
+    rag_store = get_store()
+    rag_assistant = get_assistant()
+    counts = await run_in_threadpool(rag_store.stats)
+    return {
+        "app": "Asuna",
+        "llm": {
+            "configured": rag_assistant.configured,
+            "model": settings.llm_model if rag_assistant.configured else None,
+            "provider": settings.provider,
+            "vision": settings.llm_vision,
+        },
+        "embedding_model": EMBEDDING_MODEL,
+        "documents": counts["documents"],
+        "chunks": counts["chunks"],
+        "pages": counts["pages"],
+        "retrieval": "Hybrid (semantic + keyword) with reciprocal-rank fusion",
+    }
+
+
+@application.get("/api/documents")
+async def list_documents() -> dict[str, Any]:
+    rag_store = get_store()
+    documents = await run_in_threadpool(rag_store.list_documents)
+    return {
+        "documents": documents,
+        "total_chunks": sum(doc["chunks"] for doc in documents),
+        "total_pages": sum(doc["pages"] for doc in documents),
+    }
+
+
+@application.post("/api/documents")
+async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
+    rag_store = get_store()
+    if not files:
+        raise HTTPException(status_code=400, detail="Choose at least one PDF to upload.")
+    if len(files) > settings.max_files:
+        raise HTTPException(status_code=400, detail=f"Upload up to {settings.max_files} PDFs at a time.")
+
+    documents: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    for upload in files:
+        name = Path(upload.filename or "Untitled.pdf").name[:180] or "Untitled.pdf"
+        try:
+            suffix = Path(name).suffix.lower()
+            if suffix not in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}:
+                raise IngestError("Only PDF and image files are supported.")
+            data = await upload.read(settings.max_file_bytes + 1)
+            if not data:
+                raise IngestError("This file is empty.")
+            if len(data) > settings.max_file_bytes:
+                raise IngestError(f"This file is larger than {settings.max_file_mb} MB.")
+            if suffix == ".pdf":
+                if b"%PDF" not in data[:1024]:
+                    raise IngestError("This file is not a valid PDF.")
+                result = await run_in_threadpool(rag_store.ingest_pdf, name, data)
+            else:
+                rag_assistant = get_assistant()
+                description = None
+                if rag_assistant.configured and settings.llm_vision:
+                    description = await rag_assistant.describe_image(data, name)
+                result = await run_in_threadpool(rag_store.ingest_image, name, data, description)
+            documents.append(result)
+        except IngestError as exc:
+            errors.append({"filename": name, "error": str(exc)})
+        except Exception:  # noqa: BLE001
+            logger.exception("Unexpected upload error for %s", name)
+            errors.append({"filename": name, "error": "Unexpected error while reading this PDF."})
+        finally:
+            await upload.close()
+
+    payload = {"documents": documents, "errors": errors}
+    return JSONResponse(payload, status_code=200 if documents else 422)
+
+
+@application.post("/api/sample")
+async def add_sample_document() -> dict[str, Any]:
+    """Add the bundled demo guide with one click from the empty desk."""
+    rag_store = get_store()
+    if not SAMPLE_PDF.is_file():
+        raise HTTPException(status_code=404, detail="The sample PDF is not available in this copy of the project.")
+    try:
+        document = await run_in_threadpool(rag_store.ingest_pdf, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
+    except IngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"documents": [document], "errors": []}
+
+
+@application.delete("/api/documents/{doc_id}")
+async def delete_document(doc_id: str) -> dict[str, Any]:
+    rag_store = get_store()
+    deleted = await run_in_threadpool(rag_store.delete_document, doc_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="That document is not in the library.")
+    return {"deleted": doc_id}
+
+
+@application.get("/api/images/{doc_id}")
+async def get_image(doc_id: str) -> FileResponse:
+    rag_store = get_store()
+    path = rag_store.data_dir / "uploads" / f"{doc_id}.jpg"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="That image is not available.")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@application.post("/api/transcribe")
+async def transcribe_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+    rag_assistant = get_assistant()
+    if not settings.llm_transcribe_model or not settings.llm_api_key:
+        raise HTTPException(status_code=501, detail="Voice transcription is not configured on this server.")
+    data = await file.read(settings.max_file_bytes + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="This audio file is empty.")
+    try:
+        import httpx
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="httpx is not installed.") from exc
+    base_url = settings.llm_base_url.rstrip("/")
+    url = base_url + "/audio/transcriptions"
+    filename = Path(file.filename or "audio.webm").name
+    try:
+        async with httpx.AsyncClient(timeout=120) as client:
+            response = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+                data={"model": settings.llm_transcribe_model},
+                files={"file": (filename, data, file.content_type or "audio/webm")},
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Transcription request failed: %s", exc)
+        raise HTTPException(status_code=502, detail="The transcription service could not be reached.") from exc
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail="The transcription service rejected the audio.")
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001
+        payload = {"text": response.text}
+    text = str(payload.get("text") or payload.get("transcript") or "").strip()
+    if not text:
+        raise HTTPException(status_code=502, detail="No speech was detected.")
+    return {"text": text}
+
+
+@application.get("/api/suggestions")
+async def suggestions() -> dict[str, Any]:
+    rag_store = get_store()
+    prompts = await run_in_threadpool(rag_store.suggestions)
+    return {"suggestions": prompts}
+
+
+@application.post("/api/chat")
+async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
+    return StreamingResponse(
+        stream_chat(payload, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[str]:
+    rag_store = get_store()
+    rag_assistant = get_assistant()
+    question = payload.question.strip()
+    history = [{"role": turn.role, "content": turn.content} for turn in payload.history[-8:]]
+
+    counts = await run_in_threadpool(rag_store.stats)
+    if counts["documents"] == 0:
+        yield sse(
+            {
+                "type": "meta",
+                "sources": [],
+                "confidence": rag_store._confidence([]),
+                "stats": {"chunks_searched": 0, "docs_searched": 0, "passages_selected": 0, "documents": 0},
+                "mode": "none",
+            }
+        )
+        message = "Your library is empty. Add a PDF first, then ask me about it."
+        async for piece in stream_words(message):
+            yield sse({"type": "token", "text": piece})
+        yield sse({"type": "done", "answer": message, "cited": [], "mode": "none"})
+        return
+
+    # Follow-up questions are rewritten into standalone queries before retrieval.
+    # The free Pollinations endpoint is rate-limited, so skip the extra LLM call there.
+    retrieval_query = question
+    if rag_assistant.configured and history and "pollinations.ai" not in settings.llm_base_url:
+        retrieval_query = await rag_assistant.condense_question(question, history)
+
+    try:
+        sources, confidence, stats = await run_in_threadpool(rag_store.search, retrieval_query, payload.doc_ids)
+    except Exception:  # noqa: BLE001
+        logger.exception("Retrieval failed")
+        yield sse({"type": "error", "message": "Search failed while reading your library. Try again."})
+        return
+
+    mode = "llm" if rag_assistant.configured else "extractive"
+    yield sse(
+        {
+            "type": "meta",
+            "sources": sources,
+            "confidence": confidence,
+            "stats": stats,
+            "mode": mode,
+            "retrieval_query": retrieval_query if retrieval_query != question else None,
+        }
+    )
+
+    if not sources:
+        message = (
+            "I couldn't find anything in your documents that relates to that question. "
+            "Try different words, ask about a specific term, or add a PDF that covers the topic."
+        )
+        async for piece in stream_words(message):
+            yield sse({"type": "token", "text": piece})
+        yield sse({"type": "done", "answer": message, "cited": [], "mode": mode})
+        return
+
+    if rag_assistant.configured:
+        answer_parts: list[str] = []
+        try:
+            async for delta in rag_assistant.stream_answer(question, sources, payload.mode, history):
+                if await request.is_disconnected():
+                    return
+                if not delta:
+                    continue
+                answer_parts.append(delta)
+                yield sse({"type": "token", "text": delta})
+            answer = "".join(answer_parts).strip()
+            if not answer:
+                raise RuntimeError("The model returned an empty response.")
+            yield sse(
+                {
+                    "type": "done",
+                    "answer": answer,
+                    "cited": cited_ids(answer, len(sources)),
+                    "mode": "llm",
+                }
+            )
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Answer model failed: %s", exc)
+            if answer_parts:
+                partial = "".join(answer_parts).strip()
+                yield sse(
+                    {
+                        "type": "done",
+                        "answer": partial,
+                        "cited": cited_ids(partial, len(sources)),
+                        "mode": "llm",
+                        "warning": "The answer stream stopped early. Check the model connection and try again.",
+                    }
+                )
+                return
+            yield sse({"type": "notice", "message": friendly_llm_error(exc)})
+
+    fallback = rag_assistant.extractive_answer(question, sources)
+    async for piece in stream_words(fallback):
+        if await request.is_disconnected():
+            return
+        yield sse({"type": "token", "text": piece})
+    yield sse(
+        {
+            "type": "done",
+            "answer": fallback,
+            "cited": cited_ids(fallback, len(sources)),
+            "mode": "extractive" if not rag_assistant.configured else "extractive-fallback",
+        }
+    )
+
+
+# ------------------------------------------------------------------- static app
+@application.get("/")
+async def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
