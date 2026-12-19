@@ -81,7 +81,6 @@ class RAGStore:
         self._version = 0
         self._indexed_version = -1
         self._chunks: list[dict[str, Any]] = []
-        self._vectors: list[list[float]] = []
         self._entries: list[dict[str, Any]] = []
         self._bm25: BM25Okapi | None = None
 
@@ -191,6 +190,7 @@ class RAGStore:
                         "kind": "pdf",
                         "image_url": "",
                         "text": piece,
+                        "vector": [],
                     }
                 )
                 chunk_texts.append(piece)
@@ -202,10 +202,11 @@ class RAGStore:
         vectors = self._embed_texts(chunk_texts)
         if vectors is None:
             vectors = [[] for _ in chunks]
+        for chunk, vec in zip(chunks, vectors):
+            chunk["vector"] = vec if vec else []
 
         with self._lock:
             self._chunks.extend(chunks)
-            self._vectors.extend(vectors)
             self._invalidate()
 
         logger.info("Indexed %s: %s pages, %s passages", filename, total_pages, len(chunks))
@@ -263,14 +264,15 @@ class RAGStore:
             "kind": "image",
             "image_url": f"/api/images/{doc_id}",
             "text": full_text,
+            "vector": [],
         }
 
         vecs = self._embed_texts([full_text])
-        vec = vecs[0] if vecs else []
+        if vecs:
+            chunk["vector"] = vecs[0]
 
         with self._lock:
             self._chunks.append(chunk)
-            self._vectors.append(vec)
             self._invalidate()
 
         logger.info("Indexed image %s (%s characters)", filename, len(full_text))
@@ -307,7 +309,6 @@ class RAGStore:
             before = len(self._chunks)
             keep = [i for i, c in enumerate(self._chunks) if c["doc_id"] != doc_id]
             self._chunks = [self._chunks[i] for i in keep]
-            self._vectors = [self._vectors[i] for i in keep] if len(self._vectors) == before else self._vectors
             if len(self._chunks) == before:
                 return False
             try:
@@ -358,7 +359,6 @@ class RAGStore:
             self._ensure_index()
             entries = list(self._entries)
             bm25 = self._bm25
-            vectors = list(self._vectors)
             chunks = list(self._chunks)
 
         if allowed_docs is not None:
@@ -366,6 +366,7 @@ class RAGStore:
 
         chunks_searched = len(entries)
         docs_searched = len({entry["meta"].get("doc_id") for entry in entries})
+        vectors = [c.get("vector") or [] for c in chunks]
         has_dense = self._dense_enabled and any(v for v in vectors) and bool(query)
         strategy = (
             "Hybrid search: hosted embeddings + keyword (BM25), fused with RRF"
@@ -394,7 +395,8 @@ class RAGStore:
             if qvec:
                 qv = qvec[0]
                 scored: list[tuple[float, int]] = []
-                for idx, (chunk, vec) in enumerate(zip(chunks, vectors)):
+                for idx, chunk in enumerate(chunks):
+                    vec = chunk.get("vector") or []
                     if allowed_docs is not None and str(chunk["doc_id"]) not in allowed_docs:
                         continue
                     if not vec:
