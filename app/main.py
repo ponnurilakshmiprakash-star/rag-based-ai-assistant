@@ -51,7 +51,7 @@ async def lifespan(_: FastAPI):
     if is_production() and not AUTH_SECRET:
         raise RuntimeError("AUTH_SECRET is required in production. Set it in the environment.")
     if is_production() and not upstash_configured():
-        logger.warning("Upstash not configured; using in-memory auth storage (not durable across serverless instances).")
+        raise RuntimeError("UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are required in production.")
     store = RAGStore(settings)
     assistant = RAGAssistant(settings)
     try:
