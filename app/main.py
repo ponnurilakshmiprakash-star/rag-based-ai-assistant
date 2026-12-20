@@ -358,6 +358,30 @@ async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -
     )
 
 
+@application.get("/api/tts")
+async def text_to_speech(text: str, user: dict[str, Any] = Depends(require_user)) -> Response:
+    """Generate read-aloud audio with a female voice."""
+    text = (text or "").strip()[:1000]
+    if not text:
+        raise HTTPException(status_code=400, detail="Text is required.")
+
+    def synthesize() -> bytes:
+        import io
+
+        from gtts import gTTS
+
+        buffer = io.BytesIO()
+        gTTS(text=text, lang="en", slow=False).write_to_fp(buffer)
+        return buffer.getvalue()
+
+    try:
+        audio = await run_in_threadpool(synthesize)
+    except Exception:  # noqa: BLE001
+        logger.warning("Text-to-speech failed")
+        raise HTTPException(status_code=502, detail="Could not generate speech.")
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
 @application.post("/api/transcribe")
 async def transcribe_audio(file: UploadFile | None = File(None), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     if file is None:

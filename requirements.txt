@@ -19,6 +19,9 @@ pillow>=10
 # HTTP client
 httpx>=0.27
 
+# Text to speech (female read-aloud voice)
+gTTS>=2.5,<3
+
 # Auth (JWT + password hashing)
 PyJWT>=2.8
 bcrypt>=4.0

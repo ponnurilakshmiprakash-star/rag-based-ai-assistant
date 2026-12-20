@@ -1778,9 +1778,11 @@
     return voices.find(function (v) { return v.lang && v.lang.toLowerCase().indexOf('en') === 0; }) || voices[0];
   }
 
-  function speakText(text) {
+  let currentReadAudio = null;
+
+  function speakWithBrowser(text) {
     if (!window.speechSynthesis) return;
-    const utterance = new SpeechSynthesisUtterance(stripMarkdown(text));
+    const utterance = new SpeechSynthesisUtterance(text);
     const voice = pickReadVoice();
     if (voice) utterance.voice = voice;
     utterance.rate = 1.0;
@@ -1788,6 +1790,28 @@
     utterance.volume = 1;
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utterance);
+  }
+
+  function speakText(text) {
+    const spoken = stripMarkdown(text);
+    if (!spoken) return;
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    if (currentReadAudio) {
+      try { currentReadAudio.pause(); } catch (error) { /* ignore */ }
+      currentReadAudio = null;
+    }
+    const url = '/api/tts?text=' + encodeURIComponent(spoken.slice(0, 1000));
+    fetch(url, { headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {} })
+      .then(function (response) {
+        if (!response.ok) throw new Error('tts failed');
+        return response.blob();
+      })
+      .then(function (blob) {
+        const audio = new Audio(URL.createObjectURL(blob));
+        currentReadAudio = audio;
+        audio.play().catch(function () { speakWithBrowser(spoken); });
+      })
+      .catch(function () { speakWithBrowser(spoken); });
   }
 
   function updateAutoReadUI() {
