@@ -88,6 +88,7 @@ class RAGStore:
         self._chunks: list[dict[str, Any]] = []
         self._entries: list[dict[str, Any]] = []
         self._bm25: BM25Okapi | None = None
+        self._seeded_users: set[str] = set()
 
     @property
     def version(self) -> int:
@@ -190,17 +191,20 @@ class RAGStore:
             "image_url": chunk.get("image_url") or "",
             "image_urls": list(chunk.get("image_urls") or []),
             "doc_image_url": chunk.get("doc_image_url") or "",
+            "user_id": str(chunk.get("user_id") or "local"),
         }
 
-    def document_count(self) -> int:
-        return len({c["doc_id"] for c in self._chunks})
+    def document_count(self, user_id: str = "local") -> int:
+        return len({c["doc_id"] for c in self._chunks if str(c.get("user_id") or "local") == user_id})
 
     def _collection_metadatas(self) -> list[dict[str, Any]]:
         return [self._chunk_meta(c) for c in self._chunks]
 
-    def list_documents(self) -> list[dict[str, Any]]:
+    def list_documents(self, user_id: str = "local") -> list[dict[str, Any]]:
         buckets: dict[str, dict[str, Any]] = {}
         for meta in self._collection_metadatas():
+            if str(meta.get("user_id") or "local") != user_id:
+                continue
             doc_id = str(meta.get("doc_id") or "")
             if not doc_id:
                 continue
@@ -225,15 +229,15 @@ class RAGStore:
             bucket["chunks"] += 1
         return sorted(buckets.values(), key=lambda item: item["created_at"], reverse=True)
 
-    def stats(self) -> dict[str, int]:
-        documents = self.list_documents()
+    def stats(self, user_id: str = "local") -> dict[str, int]:
+        documents = self.list_documents(user_id)
         return {
             "documents": len(documents),
             "chunks": sum(doc["chunks"] for doc in documents),
             "pages": sum(doc["pages"] for doc in documents),
         }
 
-    def ingest_pdf(self, filename: str, data: bytes) -> dict[str, Any]:
+    def ingest_pdf(self, filename: str, data: bytes, user_id: str = "local") -> dict[str, Any]:
         pages, total_pages = extract_pages(data)
         page_images = extract_page_images(data)
         doc_id = uuid.uuid4().hex[:12]
@@ -279,6 +283,7 @@ class RAGStore:
                         "image_url": page_urls[0] if page_urls else "",
                         "image_urls": page_urls,
                         "doc_image_url": doc_image_url,
+                        "user_id": user_id,
                         "text": piece,
                         "vector": [],
                     }
@@ -315,7 +320,7 @@ class RAGStore:
             "created_at": created_at,
         }
 
-    def ingest_image(self, filename: str, data: bytes, description: str | None = None) -> dict[str, Any]:
+    def ingest_image(self, filename: str, data: bytes, description: str | None = None, user_id: str = "local") -> dict[str, Any]:
         try:
             from PIL import Image
         except Exception as exc:  # noqa: BLE001
@@ -361,6 +366,7 @@ class RAGStore:
             "image_url": f"/api/images/{doc_id}",
             "image_urls": [f"/api/images/{doc_id}"],
             "doc_image_url": f"/api/images/{doc_id}",
+            "user_id": user_id,
             "text": full_text,
             "vector": [],
         }
@@ -402,26 +408,51 @@ class RAGStore:
             logger.warning("OCR failed for an image: %s", exc)
         return ""
 
-    def ensure_sample_document(self, filename: str, data: bytes) -> bool:
-        if self.document_count() > 0:
-            return False
-        self.ingest_pdf(filename, data)
-        return True
+    def ensure_sample_document(self, user_id: str, filename: str, data: bytes) -> bool:
+        with self._lock:
+            if user_id in self._seeded_users:
+                return False
+            if self.document_count(user_id) > 0:
+                self._seeded_users.add(user_id)
+                return False
+            self.ingest_pdf(filename, data, user_id)
+            self._seeded_users.add(user_id)
+            return True
 
-    def get_image_bytes(self, doc_id: str) -> bytes | None:
-        path = self.data_dir / "uploads" / f"{doc_id}.jpg"
+    def _user_owns_image(self, user_id: str, image_id: str) -> bool:
+        with self._lock:
+            for chunk in self._chunks:
+                if str(chunk.get("user_id") or "local") != user_id:
+                    continue
+                doc_id = str(chunk.get("doc_id") or "")
+                if image_id == doc_id or (doc_id and image_id.startswith(doc_id + "-")):
+                    return True
+                urls = [chunk.get("image_url")] + list(chunk.get("image_urls") or [])
+                if any(url and image_id_from_url(str(url)) == image_id for url in urls):
+                    return True
+        return False
+
+    def get_image_bytes(self, image_id: str, user_id: str = "local") -> bytes | None:
+        if not self._user_owns_image(user_id, image_id):
+            return None
+        path = self.data_dir / "uploads" / f"{image_id}.jpg"
         try:
             return path.read_bytes() if path.is_file() else None
         except Exception:  # noqa: BLE001
             return None
 
-    def delete_document(self, doc_id: str) -> bool:
+    def delete_document(self, doc_id: str, user_id: str = "local") -> bool:
         with self._lock:
-            before = len(self._chunks)
-            removed = [c for c in self._chunks if c["doc_id"] == doc_id]
-            self._chunks = [c for c in self._chunks if c["doc_id"] != doc_id]
-            if len(self._chunks) == before:
+            removed = [
+                c for c in self._chunks
+                if c["doc_id"] == doc_id and str(c.get("user_id") or "local") == user_id
+            ]
+            if not removed:
                 return False
+            self._chunks = [
+                c for c in self._chunks
+                if not (c["doc_id"] == doc_id and str(c.get("user_id") or "local") == user_id)
+            ]
             image_ids = {doc_id}
             for chunk in removed:
                 for url in [chunk.get("image_url")] + list(chunk.get("image_urls") or []):
@@ -468,15 +499,23 @@ class RAGStore:
         self,
         query: str,
         doc_ids: list[str] | None = None,
+        user_id: str = "local",
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         query = (query or "").strip()
         allowed_docs = set(doc_ids) if doc_ids else None
 
         with self._lock:
             self._ensure_index()
-            entries = list(self._entries)
+            all_entries = list(self._entries)
+            entries = [
+                entry for entry in all_entries
+                if str(entry["meta"].get("user_id") or "local") == user_id
+            ]
             bm25 = self._bm25
-            chunks = list(self._chunks)
+            chunks = [
+                chunk for chunk in self._chunks
+                if str(chunk.get("user_id") or "local") == user_id
+            ]
 
         if allowed_docs is not None:
             entries = [entry for entry in entries if str(entry["meta"].get("doc_id")) in allowed_docs]
@@ -534,8 +573,10 @@ class RAGStore:
         if bm25 is not None and query_tokens:
             try:
                 scores = bm25.get_scores(query_tokens)
-                for score, entry in zip(scores, self._entries):
+                for score, entry in zip(scores, all_entries):
                     if score <= 0:
+                        continue
+                    if str(entry["meta"].get("user_id") or "local") != user_id:
                         continue
                     doc_id = entry["meta"].get("doc_id")
                     if allowed_docs is not None and str(doc_id) not in allowed_docs:
@@ -638,7 +679,7 @@ class RAGStore:
         return sources, self._confidence(sources, has_dense), stats
 
     @staticmethod
-    def _confidence(sources: list[dict[str, Any]], has_dense: bool) -> dict[str, Any]:
+    def _confidence(sources: list[dict[str, Any]], has_dense: bool = False) -> dict[str, Any]:
         if not sources:
             return {
                 "level": "none",
@@ -684,16 +725,19 @@ class RAGStore:
             "note": "The match is weak. Rephrase the question or add a PDF that covers this topic.",
         }
 
-    def suggestions(self) -> list[str]:
+    def suggestions(self, user_id: str = "local") -> list[str]:
         with self._lock:
             self._ensure_index()
-            entries = list(self._entries)
+            entries = [
+                entry for entry in self._entries
+                if str(entry["meta"].get("user_id") or "local") == user_id
+            ]
             bm25 = self._bm25
 
         if not entries or bm25 is None:
             return []
 
-        documents = self.list_documents()
+        documents = self.list_documents(user_id)
         term_scores: Counter[str] = Counter()
         term_counts: Counter[str] = Counter()
         display_forms: dict[str, Counter[str]] = {}

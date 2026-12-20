@@ -65,18 +65,10 @@ async def lifespan(_: FastAPI):
         await run_in_threadpool(store.warmup)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Embedding warm-up failed: %s", exc)
-    # Auto-load the bundled demo guide on stateless hosts (e.g. Vercel) so the
-    # desk is never empty on a cold start.
-    try:
-        if SAMPLE_PDF.is_file():
-            await run_in_threadpool(store.ensure_sample_document, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Auto-loading sample document failed: %s", exc)
     logger.info(
-        "Asuna ready | answer model: %s | provider: %s | documents: %s",
+        "Asuna ready | answer model: %s | provider: %s",
         settings.display_model,
         settings.provider,
-        store.document_count(),
     )
     yield
 
@@ -178,6 +170,21 @@ async def stream_words(text: str) -> AsyncIterator[str]:
         yield piece
 
 
+async def ensure_user_sample(rag_store: RAGStore, user_id: str) -> None:
+    """Add the bundled guide once to a user's private library."""
+    if not SAMPLE_PDF.is_file():
+        return
+    try:
+        await run_in_threadpool(
+            rag_store.ensure_sample_document,
+            user_id,
+            SAMPLE_PDF.name,
+            SAMPLE_PDF.read_bytes(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auto-loading sample document failed for %s: %s", user_id, exc)
+
+
 # ---------------------------------------------------------------------- routes
 @application.get("/api/health")
 async def health() -> dict[str, str]:
@@ -230,10 +237,11 @@ async def deep_health() -> dict[str, Any]:
 
 
 @application.get("/api/status")
-async def status() -> dict[str, Any]:
+async def status(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
     rag_assistant = get_assistant()
-    counts = await run_in_threadpool(rag_store.stats)
+    await ensure_user_sample(rag_store, user["id"])
+    counts = await run_in_threadpool(rag_store.stats, user["id"])
     embedding_model = rag_store.embedding_model
     dense_enabled = rag_store.dense_enabled
     return {
@@ -261,7 +269,8 @@ async def status() -> dict[str, Any]:
 @application.get("/api/documents")
 async def list_documents(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
-    documents = await run_in_threadpool(rag_store.list_documents)
+    await ensure_user_sample(rag_store, user["id"])
+    documents = await run_in_threadpool(rag_store.list_documents, user["id"])
     return {
         "documents": documents,
         "total_chunks": sum(doc["chunks"] for doc in documents),
@@ -294,13 +303,13 @@ async def upload_documents(files: list[UploadFile] = File(...), user: dict[str, 
             if suffix == ".pdf":
                 if b"%PDF" not in data[:1024]:
                     raise IngestError("This file is not a valid PDF.")
-                result = await run_in_threadpool(rag_store.ingest_pdf, name, data)
+                result = await run_in_threadpool(rag_store.ingest_pdf, name, data, user_id=user["id"])
             else:
                 rag_assistant = get_assistant()
                 description = None
                 if rag_assistant.configured and settings.llm_vision:
                     description = await rag_assistant.describe_image(data, name)
-                result = await run_in_threadpool(rag_store.ingest_image, name, data, description)
+                result = await run_in_threadpool(rag_store.ingest_image, name, data, description, user_id=user["id"])
             documents.append(result)
         except IngestError as exc:
             errors.append({"filename": name, "error": str(exc)})
@@ -321,7 +330,7 @@ async def add_sample_document(user: dict[str, Any] = Depends(require_user)) -> d
     if not SAMPLE_PDF.is_file():
         raise HTTPException(status_code=404, detail="The sample PDF is not available in this copy of the project.")
     try:
-        document = await run_in_threadpool(rag_store.ingest_pdf, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
+        document = await run_in_threadpool(rag_store.ingest_pdf, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes(), user_id=user["id"])
     except IngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"documents": [document], "errors": []}
@@ -330,7 +339,7 @@ async def add_sample_document(user: dict[str, Any] = Depends(require_user)) -> d
 @application.delete("/api/documents/{doc_id}")
 async def delete_document(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
-    deleted = await run_in_threadpool(rag_store.delete_document, doc_id)
+    deleted = await run_in_threadpool(rag_store.delete_document, doc_id, user_id=user["id"])
     if not deleted:
         raise HTTPException(status_code=404, detail="That document is not in the library.")
     return {"deleted": doc_id}
@@ -339,7 +348,7 @@ async def delete_document(doc_id: str, user: dict[str, Any] = Depends(require_us
 @application.get("/api/images/{doc_id}")
 async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> Response:
     rag_store = get_store()
-    data = await run_in_threadpool(rag_store.get_image_bytes, doc_id)
+    data = await run_in_threadpool(rag_store.get_image_bytes, doc_id, user["id"])
     if not data:
         raise HTTPException(status_code=404, detail="That image is not available.")
     return Response(
@@ -392,7 +401,8 @@ async def transcribe_audio(file: UploadFile | None = File(None), user: dict[str,
 @application.get("/api/suggestions")
 async def suggestions(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
-    prompts = await run_in_threadpool(rag_store.suggestions)
+    await ensure_user_sample(rag_store, user["id"])
+    prompts = await run_in_threadpool(rag_store.suggestions, user["id"])
     return {"suggestions": prompts}
 
 
@@ -425,7 +435,7 @@ async def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
 async def chat(payload: ChatRequest, request: Request, user: dict[str, Any] = Depends(require_user)) -> StreamingResponse:
     check_rate_limit(user["id"])
     return StreamingResponse(
-        stream_chat(payload, request),
+        stream_chat(payload, request, user["id"]),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -435,13 +445,13 @@ async def chat(payload: ChatRequest, request: Request, user: dict[str, Any] = De
     )
 
 
-async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[str]:
+async def stream_chat(payload: ChatRequest, request: Request, user_id: str) -> AsyncIterator[str]:
     rag_store = get_store()
     rag_assistant = get_assistant()
     question = payload.question.strip()
     history = [{"role": turn.role, "content": turn.content} for turn in payload.history[-8:]]
 
-    counts = await run_in_threadpool(rag_store.stats)
+    counts = await run_in_threadpool(rag_store.stats, user_id)
     if counts["documents"] == 0 and not rag_assistant.configured:
         yield sse(
             {
@@ -465,7 +475,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
         retrieval_query = await rag_assistant.condense_question(question, history)
 
     try:
-        sources, confidence, stats = await run_in_threadpool(rag_store.search, retrieval_query, payload.doc_ids)
+        sources, confidence, stats = await run_in_threadpool(rag_store.search, retrieval_query, payload.doc_ids, user_id)
     except Exception:  # noqa: BLE001
         logger.exception("Retrieval failed")
         yield sse({"type": "error", "message": "Search failed while reading your library. Try again."})

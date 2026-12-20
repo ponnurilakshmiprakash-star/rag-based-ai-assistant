@@ -85,6 +85,7 @@ class RAGStore:
         self._indexed_version = -1
         self._entries: list[dict[str, Any]] = []
         self._bm25: BM25Okapi | None = None
+        self._seeded_users: set[str] = set()
 
     # ------------------------------------------------------------------ basics
     @property
@@ -121,16 +122,18 @@ class RAGStore:
         except Exception as exc:  # noqa: BLE001
             return {"dense": "error", "reason": str(exc)[:200]}
 
-    def document_count(self) -> int:
-        return len(self._collection_metadatas())
+    def document_count(self, user_id: str = "local") -> int:
+        return len(self.list_documents(user_id))
 
     def _collection_metadatas(self) -> list[dict[str, Any]]:
         data = self.vector_store.get(include=["metadatas"])
         return [meta or {} for meta in (data.get("metadatas") or [])]
 
-    def list_documents(self) -> list[dict[str, Any]]:
+    def list_documents(self, user_id: str = "local") -> list[dict[str, Any]]:
         buckets: dict[str, dict[str, Any]] = {}
         for meta in self._collection_metadatas():
+            if str(meta.get("user_id") or "local") != user_id:
+                continue
             doc_id = str(meta.get("doc_id") or "")
             if not doc_id:
                 continue
@@ -155,8 +158,8 @@ class RAGStore:
             bucket["chunks"] += 1
         return sorted(buckets.values(), key=lambda item: item["created_at"], reverse=True)
 
-    def stats(self) -> dict[str, int]:
-        documents = self.list_documents()
+    def stats(self, user_id: str = "local") -> dict[str, int]:
+        documents = self.list_documents(user_id)
         return {
             "documents": len(documents),
             "chunks": sum(doc["chunks"] for doc in documents),
@@ -164,7 +167,7 @@ class RAGStore:
         }
 
     # ---------------------------------------------------------------- ingestion
-    def ingest_pdf(self, filename: str, data: bytes) -> dict[str, Any]:
+    def ingest_pdf(self, filename: str, data: bytes, user_id: str = "local") -> dict[str, Any]:
         pages, total_pages = extract_pages(data)
         page_images = extract_page_images(data)
         doc_id = uuid.uuid4().hex[:12]
@@ -214,6 +217,7 @@ class RAGStore:
                             "image_url": page_urls[0] if page_urls else "",
                             "image_urls_json": json.dumps(page_urls),
                             "doc_image_url": doc_image_url,
+                            "user_id": user_id,
                         },
                     )
                 )
@@ -263,7 +267,7 @@ class RAGStore:
             "created_at": created_at,
         }
 
-    def ingest_image(self, filename: str, data: bytes, description: str | None = None) -> dict[str, Any]:
+    def ingest_image(self, filename: str, data: bytes, description: str | None = None, user_id: str = "local") -> dict[str, Any]:
         """Index an image using local OCR and an optional model description."""
         try:
             from PIL import Image
@@ -312,6 +316,7 @@ class RAGStore:
                 "image_url": f"/api/images/{doc_id}",
                 "image_urls_json": json.dumps([f"/api/images/{doc_id}"]),
                 "doc_image_url": f"/api/images/{doc_id}",
+                "user_id": user_id,
             },
         )
         try:
@@ -358,29 +363,58 @@ class RAGStore:
             logger.warning("OCR failed for an image: %s", exc)
         return ""
 
-    def ensure_sample_document(self, filename: str, data: bytes) -> bool:
-        if self.document_count() > 0:
-            return False
-        self.ingest_pdf(filename, data)
-        return True
+    def ensure_sample_document(self, user_id: str, filename: str, data: bytes) -> bool:
+        with self._lock:
+            if user_id in self._seeded_users:
+                return False
+            if self.document_count(user_id) > 0:
+                self._seeded_users.add(user_id)
+                return False
+            self.ingest_pdf(filename, data, user_id)
+            self._seeded_users.add(user_id)
+            return True
 
-    def get_image_bytes(self, doc_id: str) -> bytes | None:
-        path = self.data_dir / "uploads" / f"{doc_id}.jpg"
+    def _user_owns_image(self, user_id: str, image_id: str) -> bool:
+        try:
+            data = self.vector_store.get(where={"user_id": user_id}, include=["metadatas"])
+        except Exception:  # noqa: BLE001
+            return False
+        for meta in data.get("metadatas") or []:
+            meta = meta or {}
+            doc_id = str(meta.get("doc_id") or "")
+            if doc_id and (image_id == doc_id or image_id.startswith(doc_id + "-")):
+                return True
+            for url in _source_image_urls(meta):
+                if image_id_from_url(url) == image_id:
+                    return True
+        return False
+
+    def get_image_bytes(self, image_id: str, user_id: str = "local") -> bytes | None:
+        if not self._user_owns_image(user_id, image_id):
+            return None
+        path = self.data_dir / "uploads" / f"{image_id}.jpg"
         try:
             return path.read_bytes() if path.is_file() else None
         except Exception:  # noqa: BLE001
             return None
 
-    def delete_document(self, doc_id: str) -> bool:
+    def delete_document(self, doc_id: str, user_id: str = "local") -> bool:
         with self._lock:
             data = self.vector_store.get(where={"doc_id": doc_id}, include=["metadatas"])
             ids = list(data.get("ids") or [])
             metas = data.get("metadatas") or []
-            if not ids:
+            owned_ids: list[str] = []
+            owned_metas: list[dict[str, Any]] = []
+            for chunk_id, meta in zip(ids, metas):
+                meta = meta or {}
+                if str(meta.get("user_id") or "local") != user_id:
+                    continue
+                owned_ids.append(chunk_id)
+                owned_metas.append(meta)
+            if not owned_ids:
                 return False
             image_ids = {doc_id}
-            for meta in metas:
-                meta = meta or {}
+            for meta in owned_metas:
                 if meta.get("image_url"):
                     image_ids.add(image_id_from_url(str(meta.get("image_url"))))
                 try:
@@ -395,9 +429,9 @@ class RAGStore:
                     (self.data_dir / "uploads" / f"{image_id}.jpg").unlink(missing_ok=True)
                 except Exception:  # noqa: BLE001
                     logger.warning("Could not remove the stored image for %s", image_id)
-            self.vector_store.delete(ids=ids)
+            self.vector_store.delete(ids=owned_ids)
             self._invalidate()
-        logger.info("Deleted document %s (%s passages)", doc_id, len(ids))
+        logger.info("Deleted document %s (%s passages)", doc_id, len(owned_ids))
         return True
 
     # ------------------------------------------------------------------ indexing
@@ -444,13 +478,18 @@ class RAGStore:
         self,
         query: str,
         doc_ids: list[str] | None = None,
+        user_id: str = "local",
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         query = (query or "").strip()
         allowed_docs = set(doc_ids) if doc_ids else None
 
         with self._lock:
             self._ensure_index()
-            entries = list(self._entries)
+            all_entries = list(self._entries)
+            entries = [
+                entry for entry in all_entries
+                if str(entry["meta"].get("user_id") or "local") == user_id
+            ]
             bm25 = self._bm25
 
         if allowed_docs is not None:
@@ -470,7 +509,9 @@ class RAGStore:
         # 1) Semantic search through Chroma.
         dense_results: list[tuple[Document, float]] = []
         try:
-            dense_filter = {"doc_id": {"$in": sorted(allowed_docs)}} if allowed_docs else None
+            dense_filter: dict[str, Any] = {"user_id": user_id}
+            if allowed_docs:
+                dense_filter = {"$and": [{"user_id": user_id}, {"doc_id": {"$in": sorted(allowed_docs)}}]}
             dense_results = self.vector_store.similarity_search_with_score(
                 query,
                 k=min(self.settings.fetch_k, max(1, chunks_searched)),
@@ -502,8 +543,10 @@ class RAGStore:
         if bm25 is not None and query_tokens:
             try:
                 scores = bm25.get_scores(query_tokens)
-                for score, entry in zip(scores, self._entries):
+                for score, entry in zip(scores, all_entries):
                     if score <= 0:
+                        continue
+                    if str(entry["meta"].get("user_id") or "local") != user_id:
                         continue
                     doc_id = entry["meta"].get("doc_id")
                     if allowed_docs is not None and str(doc_id) not in allowed_docs:
@@ -654,16 +697,19 @@ class RAGStore:
         }
 
     # ---------------------------------------------------------------- suggestions
-    def suggestions(self) -> list[str]:
+    def suggestions(self, user_id: str = "local") -> list[str]:
         with self._lock:
             self._ensure_index()
-            entries = list(self._entries)
+            entries = [
+                entry for entry in self._entries
+                if str(entry["meta"].get("user_id") or "local") == user_id
+            ]
             bm25 = self._bm25
 
         if not entries or bm25 is None:
             return []
 
-        documents = self.list_documents()
+        documents = self.list_documents(user_id)
         term_scores: Counter[str] = Counter()
         term_counts: Counter[str] = Counter()
         display_forms: dict[str, Counter[str]] = {}

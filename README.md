@@ -171,9 +171,11 @@ To reset the library, stop the server and delete the `data/chroma` folder (or se
 
 ## API
 
+All endpoints except `/api/health` and `/api/health/deep` require `Authorization: Bearer <token>`. Each account has a private document library.
+
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/status` | App status, model/provider, embedding model, library counts. |
+| `GET` | `/api/status` | App status, model/provider, embedding model, and the current user's library counts. |
 | `GET` | `/api/documents` | Documents with pages, passages, size, and upload time. |
 | `POST` | `/api/documents` | Multipart upload (`files` field, one or more PDFs). Returns `{documents, errors}`; status `422` if nothing was ingested. |
 | `POST` | `/api/sample` | Add the bundled sample guide (`sample_docs/the-quiet-hours.pdf`) with one click. |
