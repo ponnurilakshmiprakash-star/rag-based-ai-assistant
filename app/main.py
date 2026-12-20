@@ -365,19 +365,24 @@ async def text_to_speech(text: str, user: dict[str, Any] = Depends(require_user)
     if not text:
         raise HTTPException(status_code=400, detail="Text is required.")
 
-    def synthesize() -> bytes:
-        import io
-
-        from gtts import gTTS
-
-        buffer = io.BytesIO()
-        gTTS(text=text, lang="en", slow=False).write_to_fp(buffer)
-        return buffer.getvalue()
-
     try:
-        audio = await run_in_threadpool(synthesize)
+        import edge_tts
+
+        communicate = edge_tts.Communicate(
+            text,
+            "en-US-AriaNeural",
+            rate="+10%",
+            pitch="+5Hz",
+        )
+        audio = bytearray()
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                audio.extend(chunk["data"])
+        audio = bytes(audio)
     except Exception:  # noqa: BLE001
         logger.warning("Text-to-speech failed")
+        raise HTTPException(status_code=502, detail="Could not generate speech.")
+    if not audio:
         raise HTTPException(status_code=502, detail="Could not generate speech.")
     return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
