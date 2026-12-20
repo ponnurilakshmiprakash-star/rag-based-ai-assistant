@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -52,6 +52,13 @@ async def lifespan(_: FastAPI):
         raise RuntimeError("AUTH_SECRET is required in production. Set it in the environment.")
     if is_production() and not upstash_configured():
         raise RuntimeError("UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are required in production.")
+    if is_production() and not settings.llm_configured:
+        raise RuntimeError("LLM_API_KEY and LLM_MODEL are required in production. Set them in the environment.")
+    if not settings.llm_configured:
+        logger.warning(
+            "Answer model is not configured (LLM_API_KEY/LLM_MODEL missing). "
+            "Answers will use the extractive preview fallback."
+        )
     store = RAGStore(settings)
     assistant = RAGAssistant(settings)
     try:
@@ -61,8 +68,8 @@ async def lifespan(_: FastAPI):
     # Auto-load the bundled demo guide on stateless hosts (e.g. Vercel) so the
     # desk is never empty on a cold start.
     try:
-        if store.document_count() == 0 and SAMPLE_PDF.is_file():
-            await run_in_threadpool(store.ingest_pdf, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
+        if SAMPLE_PDF.is_file():
+            await run_in_threadpool(store.ensure_sample_document, SAMPLE_PDF.name, SAMPLE_PDF.read_bytes())
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auto-loading sample document failed: %s", exc)
     logger.info(
@@ -330,12 +337,16 @@ async def delete_document(doc_id: str, user: dict[str, Any] = Depends(require_us
 
 
 @application.get("/api/images/{doc_id}")
-async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> FileResponse:
+async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> Response:
     rag_store = get_store()
-    path = rag_store.data_dir / "uploads" / f"{doc_id}.jpg"
-    if not path.is_file():
+    data = await run_in_threadpool(rag_store.get_image_bytes, doc_id)
+    if not data:
         raise HTTPException(status_code=404, detail="That image is not available.")
-    return FileResponse(path, media_type="image/jpeg")
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @application.post("/api/transcribe")

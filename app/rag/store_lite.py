@@ -366,6 +366,19 @@ class RAGStore:
             logger.warning("OCR failed for an image: %s", exc)
         return ""
 
+    def ensure_sample_document(self, filename: str, data: bytes) -> bool:
+        if self.document_count() > 0:
+            return False
+        self.ingest_pdf(filename, data)
+        return True
+
+    def get_image_bytes(self, doc_id: str) -> bytes | None:
+        path = self.data_dir / "uploads" / f"{doc_id}.jpg"
+        try:
+            return path.read_bytes() if path.is_file() else None
+        except Exception:  # noqa: BLE001
+            return None
+
     def delete_document(self, doc_id: str) -> bool:
         with self._lock:
             before = len(self._chunks)
