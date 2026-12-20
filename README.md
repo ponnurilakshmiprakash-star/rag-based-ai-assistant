@@ -224,6 +224,16 @@ data/                  Local Chroma database (git-ignored)
 
 ---
 
+## Tests
+
+Run the automated user-isolation tests (no server, API keys, or network needed; uses temporary storage and bundled test PDFs):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The suite checks that document lists, status counts, suggestions, PDF page images, search results, chat sources, attachment filters, deletion, and shared-storage keys stay private to each account.
+
 ## Notes and limits
 
 - **Text-based PDFs only.** Scanned PDFs need OCR first; Asuna reports this clearly instead of indexing an empty document.
