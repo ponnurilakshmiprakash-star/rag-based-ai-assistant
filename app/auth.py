@@ -80,16 +80,12 @@ def _redis_command(*args: str) -> Any:
             resp = client.post(
                 UPSTASH_URL,
                 headers={"Authorization": f"Bearer {UPSTASH_TOKEN}", "Content-Type": "application/json"},
-                json=[list(args)],
+                json=list(args),
             )
         if resp.status_code >= 400:
             raise UpstashUnavailable(f"Upstash returned HTTP {resp.status_code}")
         data = resp.json()
-        if isinstance(data, dict):
-            return data.get("result")
-        if isinstance(data, list) and data:
-            return data[0].get("result") if isinstance(data[0], dict) else data[0]
-        return None
+        return data.get("result") if isinstance(data, dict) else None
     except UpstashUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
