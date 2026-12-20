@@ -4,8 +4,10 @@ import contextlib
 import fnmatch
 import json
 import os
+import re
 import tempfile
 import unittest
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,7 @@ from app.config import settings as base_settings  # noqa: E402
 from app.rag import store_lite as store_lite_module  # noqa: E402
 from app.rag.assistant import RAGAssistant  # noqa: E402
 from app.rag.store_lite import RAGStore as LiteRAGStore  # noqa: E402
+from langchain_core.embeddings import Embeddings  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 ALICE_ID = "alice-user-0001"
@@ -63,6 +66,26 @@ BOB_PDF = FIXTURES / "bob-report.pdf"
 @contextlib.asynccontextmanager
 async def _noop_lifespan(_app):
     yield
+
+
+class _DeterministicEmbeddings(Embeddings):
+    """Offline embeddings for Chroma tests (no ONNX download or API calls)."""
+
+    DIM = 32
+
+    def _vector(self, text: str) -> list[float]:
+        vector = [0.0] * self.DIM
+        for word in re.findall(r"[a-z0-9]+", (text or "").lower()):
+            vector[zlib.crc32(word.encode("utf-8")) % self.DIM] += 1.0
+        if not any(vector):
+            vector[0] = 1.0
+        return vector
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
 
 
 class _FakeRedis:
@@ -128,7 +151,7 @@ class _FakeRedis:
 
 class UserIsolationTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="asuna-isolation-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="asuna-isolation-test-", ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
 
         self.settings = replace(
@@ -470,6 +493,82 @@ class UserIsolationTests(unittest.TestCase):
         self.assertEqual(alice_blocked_meta["sources"], [])
         self.assertEqual(alice_blocked_meta["stats"]["chunks_searched"], 0)
         self.assertEqual(alice_blocked_meta["stats"]["docs_searched"], 0)
+
+    def test_chroma_store_documents_page_images_and_search_are_private(self) -> None:
+        try:
+            from app.rag import store_chroma
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"Chroma store is not available: {exc}")
+
+        original_embeddings = store_chroma.LocalEmbeddings
+        store_chroma.LocalEmbeddings = _DeterministicEmbeddings
+        self.addCleanup(setattr, store_chroma, "LocalEmbeddings", original_embeddings)
+
+        chroma = store_chroma.RAGStore(self.settings)
+        alice_doc = chroma.ingest_pdf("alice-report.pdf", ALICE_PDF.read_bytes(), ALICE_ID)
+        bob_doc = chroma.ingest_pdf("bob-report.pdf", BOB_PDF.read_bytes(), BOB_ID)
+        alice_id, bob_id = alice_doc["id"], bob_doc["id"]
+        self.assertNotEqual(alice_id, bob_id)
+
+        # Lists and counts only include the caller's documents.
+        alice_docs = chroma.list_documents(ALICE_ID)
+        bob_docs = chroma.list_documents(BOB_ID)
+        self.assertEqual([doc["id"] for doc in alice_docs], [alice_id])
+        self.assertEqual([doc["id"] for doc in bob_docs], [bob_id])
+        self.assertEqual(alice_docs[0]["image_url"], f"/api/images/{alice_id}-p1-1")
+        self.assertEqual(bob_docs[0]["image_url"], f"/api/images/{bob_id}-p1-1")
+        self.assertEqual(chroma.stats(ALICE_ID), {"documents": 1, "chunks": 2, "pages": 2})
+        self.assertEqual(chroma.stats(BOB_ID), {"documents": 1, "chunks": 2, "pages": 2})
+        self.assertEqual(chroma.stats(CHARLIE_ID), {"documents": 0, "chunks": 0, "pages": 0})
+
+        # Embedded page images are readable only by their owner.
+        alice_images = [f"{alice_id}-p1-1", f"{alice_id}-p2-1"]
+        bob_images = [f"{bob_id}-p1-1", f"{bob_id}-p2-1"]
+        for image_id in alice_images:
+            own = chroma.get_image_bytes(image_id, ALICE_ID)
+            self.assertTrue(own and own.startswith(b"\xff\xd8"), image_id)
+            self.assertIsNone(chroma.get_image_bytes(image_id, BOB_ID), image_id)
+            self.assertIsNone(chroma.get_image_bytes(image_id, CHARLIE_ID), image_id)
+        for image_id in bob_images:
+            own = chroma.get_image_bytes(image_id, BOB_ID)
+            self.assertTrue(own and own.startswith(b"\xff\xd8"), image_id)
+            self.assertIsNone(chroma.get_image_bytes(image_id, ALICE_ID), image_id)
+
+        # Dense and keyword retrieval return only the caller's documents.
+        alice_sources, _, alice_stats = chroma.search("Zanzibar beacon coral tide", None, ALICE_ID)
+        self.assertTrue(alice_sources)
+        self.assertEqual({source["doc_id"] for source in alice_sources}, {alice_id})
+        self.assertEqual(alice_stats["docs_searched"], 1)
+        self.assertEqual(alice_stats["chunks_searched"], 2)
+        bob_sources, _, bob_stats = chroma.search("Kestrel compass harbor moon", None, BOB_ID)
+        self.assertTrue(bob_sources)
+        self.assertEqual({source["doc_id"] for source in bob_sources}, {bob_id})
+        self.assertEqual(bob_stats["docs_searched"], 1)
+        self.assertEqual(bob_stats["chunks_searched"], 2)
+
+        alice_cross, _, _ = chroma.search("Kestrel compass", None, ALICE_ID)
+        self.assertTrue(all(source["doc_id"] == alice_id for source in alice_cross))
+        bob_cross, _, _ = chroma.search("Zanzibar beacon", None, BOB_ID)
+        self.assertTrue(all(source["doc_id"] == bob_id for source in bob_cross))
+
+        # A caller cannot reach another document by passing its id in the filter.
+        blocked, _, blocked_stats = chroma.search("Zanzibar beacon", [bob_id], ALICE_ID)
+        self.assertEqual(blocked, [])
+        self.assertEqual(blocked_stats["chunks_searched"], 0)
+        blocked, _, blocked_stats = chroma.search("Kestrel compass", [alice_id], BOB_ID)
+        self.assertEqual(blocked, [])
+        self.assertEqual(blocked_stats["chunks_searched"], 0)
+
+        # Cross-user delete fails; owner delete removes only that user's page images.
+        self.assertFalse(chroma.delete_document(alice_id, BOB_ID))
+        self.assertIsNotNone(chroma.get_image_bytes(alice_images[0], ALICE_ID))
+        self.assertTrue(chroma.delete_document(alice_id, ALICE_ID))
+        for image_id in alice_images:
+            self.assertIsNone(chroma.get_image_bytes(image_id, ALICE_ID), image_id)
+        self.assertEqual([doc["id"] for doc in chroma.list_documents(ALICE_ID)], [])
+        self.assertEqual([doc["id"] for doc in chroma.list_documents(BOB_ID)], [bob_id])
+        for image_id in bob_images:
+            self.assertIsNotNone(chroma.get_image_bytes(image_id, BOB_ID), image_id)
 
     def test_shared_store_namespaces_documents_images_and_search(self) -> None:
         from app.rag import store_remote
