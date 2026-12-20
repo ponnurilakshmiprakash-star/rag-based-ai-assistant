@@ -19,7 +19,7 @@ from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 
 from ..config import Settings
-from .common import IngestError, clean_pages, extract_pages
+from .common import IngestError, clean_pages, extract_page_images, extract_pages, image_id_from_url
 from .text_utils import GENERIC_DOC_WORDS, content_terms, normalize_word, stem, tokenize
 
 logger = logging.getLogger("asuna.store")
@@ -187,7 +187,9 @@ class RAGStore:
             "created_at": chunk["created_at"],
             "size_bytes": chunk["size_bytes"],
             "kind": chunk["kind"],
-            "image_url": chunk["image_url"],
+            "image_url": chunk.get("image_url") or "",
+            "image_urls": list(chunk.get("image_urls") or []),
+            "doc_image_url": chunk.get("doc_image_url") or "",
         }
 
     def document_count(self) -> int:
@@ -212,9 +214,14 @@ class RAGStore:
                     "size_bytes": int(meta.get("size_bytes") or 0),
                     "created_at": str(meta.get("created_at") or ""),
                     "kind": str(meta.get("kind") or "pdf"),
-                    "image_url": str(meta.get("image_url") or ""),
+                    "image_url": "",
                 },
             )
+            if not bucket["image_url"]:
+                for field in ("doc_image_url", "image_url"):
+                    if meta.get(field):
+                        bucket["image_url"] = str(meta.get(field))
+                        break
             bucket["chunks"] += 1
         return sorted(buckets.values(), key=lambda item: item["created_at"], reverse=True)
 
@@ -228,13 +235,32 @@ class RAGStore:
 
     def ingest_pdf(self, filename: str, data: bytes) -> dict[str, Any]:
         pages, total_pages = extract_pages(data)
+        page_images = extract_page_images(data)
         doc_id = uuid.uuid4().hex[:12]
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        uploads_dir = self.data_dir / "uploads"
+        page_image_urls: dict[int, list[str]] = {}
+        doc_image_url = ""
+        for page_number, image_list in page_images.items():
+            for index, image_bytes in enumerate(image_list, start=1):
+                image_id = f"{doc_id}-p{page_number}-{index}"
+                try:
+                    uploads_dir.mkdir(parents=True, exist_ok=True)
+                    (uploads_dir / f"{image_id}.jpg").write_bytes(image_bytes)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Could not save extracted image %s", image_id)
+                    continue
+                image_url = f"/api/images/{image_id}"
+                page_image_urls.setdefault(page_number, []).append(image_url)
+                if not doc_image_url:
+                    doc_image_url = image_url
 
         chunk_texts: list[str] = []
         chunks: list[dict[str, Any]] = []
         chunk_index = 0
         for page_number, page_text in pages:
+            page_urls = page_image_urls.get(page_number, [])
             for piece in self.splitter.split_text(page_text):
                 piece = piece.strip()
                 if len(piece) < 20:
@@ -250,7 +276,9 @@ class RAGStore:
                         "created_at": created_at,
                         "size_bytes": len(data),
                         "kind": "pdf",
-                        "image_url": "",
+                        "image_url": page_urls[0] if page_urls else "",
+                        "image_urls": page_urls,
+                        "doc_image_url": doc_image_url,
                         "text": piece,
                         "vector": [],
                     }
@@ -259,6 +287,12 @@ class RAGStore:
                 chunk_index += 1
 
         if not chunks:
+            for urls in page_image_urls.values():
+                for url in urls:
+                    try:
+                        (uploads_dir / f"{image_id_from_url(url)}.jpg").unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        pass
             raise IngestError("This PDF did not produce enough readable text to index.")
 
         vectors = self._embed_texts(chunk_texts)
@@ -325,6 +359,8 @@ class RAGStore:
             "size_bytes": len(data),
             "kind": "image",
             "image_url": f"/api/images/{doc_id}",
+            "image_urls": [f"/api/images/{doc_id}"],
+            "doc_image_url": f"/api/images/{doc_id}",
             "text": full_text,
             "vector": [],
         }
@@ -382,14 +418,20 @@ class RAGStore:
     def delete_document(self, doc_id: str) -> bool:
         with self._lock:
             before = len(self._chunks)
-            keep = [i for i, c in enumerate(self._chunks) if c["doc_id"] != doc_id]
-            self._chunks = [self._chunks[i] for i in keep]
+            removed = [c for c in self._chunks if c["doc_id"] == doc_id]
+            self._chunks = [c for c in self._chunks if c["doc_id"] != doc_id]
             if len(self._chunks) == before:
                 return False
-            try:
-                (self.data_dir / "uploads" / f"{doc_id}.jpg").unlink(missing_ok=True)
-            except Exception:  # noqa: BLE001
-                logger.warning("Could not remove the stored image for %s", doc_id)
+            image_ids = {doc_id}
+            for chunk in removed:
+                for url in [chunk.get("image_url")] + list(chunk.get("image_urls") or []):
+                    if url:
+                        image_ids.add(image_id_from_url(str(url)))
+            for image_id in image_ids:
+                try:
+                    (self.data_dir / "uploads" / f"{image_id}.jpg").unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Could not remove the stored image for %s", image_id)
             self._invalidate()
         logger.info("Deleted document %s", doc_id)
         return True
@@ -582,6 +624,9 @@ class RAGStore:
                     "keyword_coverage": round(candidate.get("kw_coverage", 0.0), 3) if has_keyword else 0.0,
                     "kind": str(meta.get("kind") or "pdf"),
                     "image_url": str(meta.get("image_url") or ""),
+                    "image_urls": [
+                        str(url) for url in (meta.get("image_urls") or []) if url
+                    ] or ([str(meta.get("image_url"))] if meta.get("image_url") else []),
                 }
             )
 

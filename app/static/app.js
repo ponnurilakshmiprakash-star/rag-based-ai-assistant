@@ -491,6 +491,14 @@
     const text = String(source.text || '');
     const long = text.length > 360;
     const rankPct = Math.round(Math.max(0, Math.min(1, Number(source.match_score) || 0)) * 100);
+    const imageUrls = (Array.isArray(source.image_urls) && source.image_urls.length)
+      ? source.image_urls
+      : (source.image_url ? [source.image_url] : []);
+    const imagesHtml = imageUrls.length
+      ? '<div class="source-images">' + imageUrls.map(function (url) {
+          return '<div class="source-image"><img src="" alt="" loading="lazy" data-auth-src="' + esc(url) + '" data-lightbox="' + esc(url) + '" /></div>';
+        }).join('') + '</div>'
+      : '';
     return (
       '<article class="evidence-card' + (active ? ' active' : '') + '" data-source="' + source.n + '" tabindex="0" aria-label="Source ' + source.n + ': ' + esc(source.filename) + ', page ' + source.page + '">' +
         '<div class="source-head">' +
@@ -504,9 +512,7 @@
             '</div>' +
           '</div>' +
         '</div>' +
-        (source.kind === 'image' && source.image_url
-          ? '<div class="source-image"><img src="" alt="" loading="lazy" data-auth-src="' + esc(source.image_url) + '" data-lightbox="' + esc(source.image_url) + '" /></div>'
-          : '') +
+        imagesHtml +
         '<p class="source-excerpt' + (long ? ' clamped' : '') + '">' + highlightExcerpt(text, terms) + '</p>' +
         '<div class="source-foot">' +
           '<div class="source-meter" title="Combined rank strength from semantic and keyword search">' +
@@ -667,7 +673,7 @@
     el.docList.innerHTML = docs.map(function (doc) {
       const pages = Number(doc.pages) || 0;
       const docChunks = Number(doc.chunks) || 0;
-      const thumb = doc.kind === 'image' && doc.image_url
+      const thumb = doc.image_url
         ? '<img class="doc-thumb" src="" alt="" loading="lazy" data-auth-src="' + esc(doc.image_url) + '" data-lightbox="' + esc(doc.image_url) + '" />'
         : '<span class="doc-spine" style="background:' + spineFor(doc.id) + '" aria-hidden="true"></span>';
       const attached = state.attachments.indexOf(doc.id) !== -1;

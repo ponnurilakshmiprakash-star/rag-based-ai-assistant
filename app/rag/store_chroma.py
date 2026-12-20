@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 import re
@@ -20,7 +21,7 @@ from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 
 from ..config import Settings
-from .common import IngestError, clean_pages, extract_pages
+from .common import IngestError, clean_pages, extract_page_images, extract_pages, image_id_from_url
 from .embeddings import LocalEmbeddings
 from .text_utils import GENERIC_DOC_WORDS, content_terms, normalize_word, stem, tokenize
 
@@ -40,6 +41,17 @@ STOP_FOR_KEYWORDS = GENERIC_DOC_WORDS | {
     "night", "nights", "people", "person", "guide", "field", "thing", "things", "way", "ways", "point", "points",
     "level", "levels", "number", "numbers", "case", "part", "parts",
 }
+
+def _source_image_urls(meta: dict[str, Any]) -> list[str]:
+    try:
+        urls = json.loads(str(meta.get("image_urls_json") or "[]"))
+    except Exception:  # noqa: BLE001
+        urls = []
+    if not isinstance(urls, list) or not urls:
+        image_url = str(meta.get("image_url") or "")
+        return [image_url] if image_url else []
+    return [str(url) for url in urls if url]
+
 
 class RAGStore:
     """Chroma vector store + BM25 keyword index with reciprocal-rank fusion."""
@@ -132,9 +144,14 @@ class RAGStore:
                     "size_bytes": int(meta.get("size_bytes") or 0),
                     "created_at": str(meta.get("created_at") or ""),
                     "kind": str(meta.get("kind") or "pdf"),
-                    "image_url": str(meta.get("image_url") or ""),
+                    "image_url": "",
                 },
             )
+            if not bucket["image_url"]:
+                for field in ("doc_image_url", "image_url"):
+                    if meta.get(field):
+                        bucket["image_url"] = str(meta.get(field))
+                        break
             bucket["chunks"] += 1
         return sorted(buckets.values(), key=lambda item: item["created_at"], reverse=True)
 
@@ -149,13 +166,34 @@ class RAGStore:
     # ---------------------------------------------------------------- ingestion
     def ingest_pdf(self, filename: str, data: bytes) -> dict[str, Any]:
         pages, total_pages = extract_pages(data)
+        page_images = extract_page_images(data)
         doc_id = uuid.uuid4().hex[:12]
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        uploads_dir = self.data_dir / "uploads"
+        page_image_urls: dict[int, list[str]] = {}
+        created_image_ids: list[str] = []
+        doc_image_url = ""
+        for page_number, image_list in page_images.items():
+            for index, image_bytes in enumerate(image_list, start=1):
+                image_id = f"{doc_id}-p{page_number}-{index}"
+                try:
+                    uploads_dir.mkdir(parents=True, exist_ok=True)
+                    (uploads_dir / f"{image_id}.jpg").write_bytes(image_bytes)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Could not save extracted image %s", image_id)
+                    continue
+                created_image_ids.append(image_id)
+                image_url = f"/api/images/{image_id}"
+                page_image_urls.setdefault(page_number, []).append(image_url)
+                if not doc_image_url:
+                    doc_image_url = image_url
 
         chunks: list[Document] = []
         ids: list[str] = []
         chunk_index = 0
         for page_number, page_text in pages:
+            page_urls = page_image_urls.get(page_number, [])
             for piece in self.splitter.split_text(page_text):
                 piece = piece.strip()
                 if len(piece) < 20:
@@ -172,6 +210,10 @@ class RAGStore:
                             "total_pages": total_pages,
                             "created_at": created_at,
                             "size_bytes": len(data),
+                            "kind": "pdf",
+                            "image_url": page_urls[0] if page_urls else "",
+                            "image_urls_json": json.dumps(page_urls),
+                            "doc_image_url": doc_image_url,
                         },
                     )
                 )
@@ -179,6 +221,11 @@ class RAGStore:
                 chunk_index += 1
 
         if not chunks:
+            for image_id in created_image_ids:
+                try:
+                    (uploads_dir / f"{image_id}.jpg").unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
             raise IngestError("This PDF did not produce enough readable text to index.")
 
         batch_size = 32
@@ -196,6 +243,11 @@ class RAGStore:
                     self.vector_store.delete(ids=added_ids)
                 except Exception:  # noqa: BLE001
                     logger.warning("Could not roll back partial chunks for %s", filename)
+            for image_id in created_image_ids:
+                try:
+                    (uploads_dir / f"{image_id}.jpg").unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
             raise IngestError("This PDF could not be indexed. Check the server logs for details.") from exc
 
         with self._lock:
@@ -258,6 +310,8 @@ class RAGStore:
                 "size_bytes": len(data),
                 "kind": "image",
                 "image_url": f"/api/images/{doc_id}",
+                "image_urls_json": json.dumps([f"/api/images/{doc_id}"]),
+                "doc_image_url": f"/api/images/{doc_id}",
             },
         )
         try:
@@ -324,11 +378,23 @@ class RAGStore:
             metas = data.get("metadatas") or []
             if not ids:
                 return False
-            if metas and str((metas[0] or {}).get("kind") or "") == "image":
+            image_ids = {doc_id}
+            for meta in metas:
+                meta = meta or {}
+                if meta.get("image_url"):
+                    image_ids.add(image_id_from_url(str(meta.get("image_url"))))
                 try:
-                    (self.data_dir / "uploads" / f"{doc_id}.jpg").unlink(missing_ok=True)
+                    urls = json.loads(str(meta.get("image_urls_json") or "[]"))
                 except Exception:  # noqa: BLE001
-                    logger.warning("Could not remove the stored image for %s", doc_id)
+                    urls = []
+                for url in urls if isinstance(urls, list) else []:
+                    if url:
+                        image_ids.add(image_id_from_url(str(url)))
+            for image_id in image_ids:
+                try:
+                    (self.data_dir / "uploads" / f"{image_id}.jpg").unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Could not remove the stored image for %s", image_id)
             self.vector_store.delete(ids=ids)
             self._invalidate()
         logger.info("Deleted document %s (%s passages)", doc_id, len(ids))
@@ -526,6 +592,7 @@ class RAGStore:
                     "keyword_coverage": round(candidate.get("kw_coverage", 0.0), 3) if has_keyword else 0.0,
                     "kind": str(meta.get("kind") or "pdf"),
                     "image_url": str(meta.get("image_url") or ""),
+                    "image_urls": _source_image_urls(meta),
                 }
             )
 

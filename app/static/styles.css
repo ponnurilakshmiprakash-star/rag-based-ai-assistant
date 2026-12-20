@@ -2514,6 +2514,8 @@ svg {
 .icon-btn.listening { color: #b8431f; }
 .icon-btn.listening svg { animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
+.source-images { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin: 8px 0; }
+.source-images .source-image { margin: 0; }
 .source-image { margin: 8px 0; }
 .source-image img { width: 100%; max-height: 180px; object-fit: contain; border-radius: 10px; cursor: zoom-in; background: rgba(0,0,0,0.04); }
 .lightbox {

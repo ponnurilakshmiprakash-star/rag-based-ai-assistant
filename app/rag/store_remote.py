@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from ..config import Settings
+from .common import image_id_from_url
 from .store_lite import EMBEDDING_MODEL, RAGStore as LiteRAGStore
 
 logger = logging.getLogger("asuna.store")
@@ -54,6 +55,18 @@ def _deserialize_chunk(raw: dict[str, Any]) -> dict[str, Any] | None:
     vector_b64 = chunk.pop("vector_b64", "")
     chunk["vector"] = _decode_vector(str(vector_b64 or ""))
     return chunk
+
+
+def _chunk_image_ids(chunks: list[dict[str, Any]], doc_id: str) -> set[str]:
+    image_ids = {doc_id}
+    for chunk in chunks:
+        urls = list(chunk.get("image_urls") or [])
+        if chunk.get("image_url"):
+            urls.append(chunk["image_url"])
+        for url in urls:
+            if url:
+                image_ids.add(image_id_from_url(str(url)))
+    return image_ids
 
 
 class _UpstashClient:
@@ -285,6 +298,13 @@ class RAGStore(LiteRAGStore):
         doc_id = str(result["id"])
         with self._lock:
             chunks = [chunk for chunk in self._chunks if chunk.get("doc_id") == doc_id]
+        for image_id in _chunk_image_ids(chunks, doc_id) - {doc_id}:
+            image_path = self.data_dir / "uploads" / f"{image_id}.jpg"
+            try:
+                if image_path.is_file():
+                    self._save_image(image_id, image_path.read_bytes())
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not save extracted image %s to shared storage", image_id)
         self._persist_document(doc_id, chunks)
         logger.info("Shared store saved %s (%s passages)", filename, len(chunks))
         return result
@@ -310,8 +330,15 @@ class RAGStore(LiteRAGStore):
 
     def delete_document(self, doc_id: str) -> bool:
         self._sync()
+        with self._lock:
+            chunks = [chunk for chunk in self._chunks if chunk.get("doc_id") == doc_id]
+        image_ids = _chunk_image_ids(chunks, doc_id)
         removed_local = super().delete_document(doc_id)
-        self._delete_image(doc_id)
+        for image_id in image_ids:
+            try:
+                self._delete_image(image_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not delete shared image %s", image_id)
         self._redis.cmd("DEL", self._doc_key(doc_id))
         member_removed = self._redis.cmd("SREM", self._docs_key, doc_id)
         self._redis.cmd("INCR", self._rev_key)
