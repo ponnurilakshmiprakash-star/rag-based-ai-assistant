@@ -1783,8 +1783,8 @@
     const utterance = new SpeechSynthesisUtterance(stripMarkdown(text));
     const voice = pickReadVoice();
     if (voice) utterance.voice = voice;
-    utterance.rate = 1.1;
-    utterance.pitch = 0.85;
+    utterance.rate = 1.0;
+    utterance.pitch = 1.2;
     utterance.volume = 1;
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utterance);
