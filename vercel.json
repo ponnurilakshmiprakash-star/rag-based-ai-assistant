@@ -4,6 +4,7 @@
     { "src": "/(.*)", "dest": "/api/index.py" }
   ],
   "env": {
+    "AUTH_SECRET": "gFaYEuOmFoaiVKzaGcwHOCqYmEP6KuhnQ7CtGzalMD0ALsK-ChAD_f55UA4n31j8",
     "DATA_DIR": "/tmp/asuna-data",
     "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
     "LLM_MODEL": "gemini-3.5-flash-lite",

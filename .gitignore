@@ -27,4 +27,7 @@ Thumbs.db
 .cloud-attachments/
 .freebuff/
 
+# Generated eval report
+evals/report.json
+
 .vercel
