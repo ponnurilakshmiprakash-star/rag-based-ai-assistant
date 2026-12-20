@@ -226,9 +226,10 @@ data/                  Local Chroma database (git-ignored)
 
 ## Tests
 
-Run the automated user-isolation tests (no server, API keys, or network needed; uses temporary storage and bundled test PDFs):
+Install test dependencies, then run the automated user-isolation tests (no server, API keys, or network needed; uses temporary storage and bundled test PDFs):
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
