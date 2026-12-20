@@ -1082,7 +1082,8 @@
     const question = String(rawText || '').trim();
     if (!question || state.streaming) return;
 
-    if (!state.docs.length) {
+    const llmConfigured = !!(state.status && state.status.llm && state.status.llm.configured);
+    if (!state.docs.length && !llmConfigured) {
       showToast('Add a PDF first, then ask a question.', 'error');
       if (window.innerWidth <= 880) {
         openDrawer(el.library);
