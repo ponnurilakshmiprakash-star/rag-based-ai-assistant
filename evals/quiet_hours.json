@@ -1,0 +1,114 @@
+{
+  "name": "quiet_hours",
+  "document": "sample_docs/the-quiet-hours.pdf",
+  "cases": [
+    {
+      "id": "q01",
+      "question": "How many hours of sleep do most healthy adults need each night?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [1],
+        "keywords": ["7 and 9 hours"]
+      }
+    },
+    {
+      "id": "q02",
+      "question": "What happens to REM sleep if you cut a night short by an hour or two?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [1],
+        "keywords": ["REM sleep", "disproportionate share"]
+      }
+    },
+    {
+      "id": "q03",
+      "question": "What does slow-wave sleep support?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [1],
+        "keywords": ["physical repair", "immune function", "long-term memory"]
+      }
+    },
+    {
+      "id": "q04",
+      "question": "How much outdoor light is recommended in the morning and for how long?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [2],
+        "keywords": ["10 to 20 minutes", "outdoor light"]
+      }
+    },
+    {
+      "id": "q05",
+      "question": "What is the 10-3-2-1 rule for the evening?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [2],
+        "keywords": ["10-3-2-1", "no caffeine for 10 hours"]
+      }
+    },
+    {
+      "id": "q06",
+      "question": "How does caffeine affect sleep and when should you stop drinking it?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [2],
+        "keywords": ["half-life", "8 to 10 hours"]
+      }
+    },
+    {
+      "id": "q07",
+      "question": "What bedroom temperature supports sleep?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [3],
+        "keywords": ["18 to 20 degrees Celsius"]
+      }
+    },
+    {
+      "id": "q08",
+      "question": "How long should a nap be to avoid grogginess?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [3],
+        "keywords": ["10 to 20 minutes", "groggy"]
+      }
+    },
+    {
+      "id": "q09",
+      "question": "What is anchor sleep for shift workers?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [3],
+        "keywords": ["3 to 4 hour block"]
+      }
+    },
+    {
+      "id": "q10",
+      "question": "What are the steps of the seven-day reset?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [4],
+        "keywords": ["Day 1", "Anchor the wake time"]
+      }
+    },
+    {
+      "id": "q11",
+      "question": "Is six hours of sleep enough for most adults?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [4],
+        "keywords": ["7 to 9 hours", "impairs attention"]
+      }
+    },
+    {
+      "id": "q12",
+      "question": "When should someone talk to a clinician about sleep problems?",
+      "mode": "balanced",
+      "ground_truth": {
+        "pages": [3],
+        "keywords": ["snore loudly", "CBT-I"]
+      }
+    }
+  ]
+}

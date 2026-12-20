@@ -6,7 +6,7 @@
 (function () {
   'use strict';
 
-  const STORAGE_KEY = 'asuna.threads.v1';
+  const THREADS_STORAGE_VERSION = 'v2';
   const MAX_FILE_MB = 25;
   const MAX_FILES = 5;
   const SPINES = ['#e07a4d', '#7f9d86', '#d4a54b', '#7a95b5', '#c76b64', '#9b86b8'];
@@ -38,6 +38,87 @@
   };
 
   let pendingDeleteId = null;
+  const AUTH_TOKEN_KEY = 'asuna.auth.token';
+  const AUTH_USER_KEY = 'asuna.auth.user';
+  state.token = window.localStorage.getItem(AUTH_TOKEN_KEY) || '';
+  state.authUser = window.localStorage.getItem(AUTH_USER_KEY) || '';
+  state.imageObjectUrls = {};
+  try { window.localStorage.removeItem('asuna.threads.v1'); } catch (error) { /* ignore */ }
+
+  function threadsStorageKey() {
+    let user = '';
+    try { user = window.localStorage.getItem(AUTH_USER_KEY) || ''; } catch (error) { /* ignore */ }
+    return 'asuna.threads.' + THREADS_STORAGE_VERSION + (user ? '.' + String(user).toLowerCase() : '');
+  }
+  if (!state.token) { window.location.replace('/login'); }
+
+  function authHeaders(extra) {
+    const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
+    if (state.token) h['Authorization'] = 'Bearer ' + state.token;
+    return h;
+  }
+
+  function revokeImageObjectUrls() {
+    Object.values(state.imageObjectUrls || {}).forEach(function (objectUrl) {
+      try { URL.revokeObjectURL(objectUrl); } catch (error) { /* ignore */ }
+    });
+    state.imageObjectUrls = {};
+  }
+
+  function clearAuthAndRedirect() {
+    revokeImageObjectUrls();
+    try {
+      const keys = Object.keys(window.localStorage);
+      keys.forEach(function (key) {
+        if (key === 'asuna.threads.v1' || key.indexOf('asuna.threads.') === 0) {
+          window.localStorage.removeItem(key);
+        }
+      });
+    } catch (error) { /* ignore */ }
+    try { window.localStorage.removeItem(AUTH_TOKEN_KEY); } catch (error) { /* ignore */ }
+    try { window.localStorage.removeItem(AUTH_USER_KEY); } catch (error) { /* ignore */ }
+    state.token = '';
+    state.authUser = '';
+    window.location.replace('/login');
+  }
+
+  async function fetchImageObjectUrl(url) {
+    if (state.imageObjectUrls[url]) return state.imageObjectUrls[url];
+    const response = await fetch(url, { headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {} });
+    if (response.status === 401) { clearAuthAndRedirect(); return new Promise(function () {}); }
+    if (!response.ok) throw new Error('Could not load image.');
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    state.imageObjectUrls[url] = objectUrl;
+    return objectUrl;
+  }
+
+  async function hydrateAuthImages(root) {
+    const scope = root || document;
+    const images = Array.from(scope.querySelectorAll('img[data-auth-src]')).filter(function (img) {
+      return img.getAttribute('data-loaded') !== '1';
+    });
+    const results = await Promise.all(images.map(async function (img) {
+      const url = img.getAttribute('data-auth-src');
+      if (!url) {
+        img.alt = 'Image could not be loaded';
+        img.classList.add('broken-image');
+        return { url: url, ok: false, error: 'Missing image URL.' };
+      }
+      img.setAttribute('data-loaded', '1');
+      try {
+        const objectUrl = await fetchImageObjectUrl(url);
+        img.src = objectUrl;
+        return { url: url, ok: true };
+      } catch (error) {
+        img.alt = 'Image could not be loaded';
+        img.classList.add('broken-image');
+        return { url: url, ok: false, error: (error && error.message) || 'Image failed to load.' };
+      }
+    }));
+    return results;
+  }
+
   let dragDepth = 0;
 
   // Cached DOM nodes
@@ -97,7 +178,14 @@
   }
 
   async function api(path, options) {
-    const response = await fetch(path, options);
+    const opts = Object.assign({}, options || {});
+    opts.headers = authHeaders(opts.headers);
+    const response = await fetch(path, opts);
+    if (response.status === 401) {
+      clearAuthAndRedirect();
+      // Keep the returned promise pending so callers do not log an unhandled rejection while the page redirects.
+      return new Promise(function () {});
+    }
     let data = null;
     try {
       data = await response.json();
@@ -353,6 +441,7 @@
     article.dataset.msg = msg.id;
     article.innerHTML = messageInner(msg, !!streaming);
     el.messages.appendChild(article);
+    hydrateAuthImages(article);
     return article;
   }
 
@@ -360,6 +449,7 @@
     el.messages.innerHTML = state.messages.map(function (msg) {
       return '<article class="message ' + msg.role + '" data-msg="' + msg.id + '">' + messageInner(msg, false) + '</article>';
     }).join('');
+    hydrateAuthImages(el.messages);
   }
 
   function scrollToBottom(force) {
@@ -415,7 +505,7 @@
           '</div>' +
         '</div>' +
         (source.kind === 'image' && source.image_url
-          ? '<div class="source-image"><img src="' + esc(source.image_url) + '" alt="" loading="lazy" data-lightbox="' + esc(source.image_url) + '" /></div>'
+          ? '<div class="source-image"><img src="" alt="" loading="lazy" data-auth-src="' + esc(source.image_url) + '" data-lightbox="' + esc(source.image_url) + '" /></div>'
           : '') +
         '<p class="source-excerpt' + (long ? ' clamped' : '') + '">' + highlightExcerpt(text, terms) + '</p>' +
         '<div class="source-foot">' +
@@ -516,6 +606,7 @@
       return sourceCardHtml(source, terms, source.n === state.activeCite);
     }).join('');
     syncChipHighlight();
+    hydrateAuthImages(el.evidenceList);
   }
 
   function focusSource(msgId, n) {
@@ -577,7 +668,7 @@
       const pages = Number(doc.pages) || 0;
       const docChunks = Number(doc.chunks) || 0;
       const thumb = doc.kind === 'image' && doc.image_url
-        ? '<img class="doc-thumb" src="' + esc(doc.image_url) + '" alt="" loading="lazy" data-lightbox="' + esc(doc.image_url) + '" />'
+        ? '<img class="doc-thumb" src="" alt="" loading="lazy" data-auth-src="' + esc(doc.image_url) + '" data-lightbox="' + esc(doc.image_url) + '" />'
         : '<span class="doc-spine" style="background:' + spineFor(doc.id) + '" aria-hidden="true"></span>';
       const attached = state.attachments.indexOf(doc.id) !== -1;
       return (
@@ -683,6 +774,7 @@
     renderLibrary();
     renderDeskTitle();
     renderEmpty();
+    await hydrateAuthImages(el.docList);
   }
 
   async function refreshSuggestions() {
@@ -765,7 +857,8 @@
     try {
       const form = new FormData();
       batch.forEach(function (file) { form.append('files', file, file.name || 'Untitled.pdf'); });
-      const response = await fetch('/api/documents', { method: 'POST', body: form });
+              const response = await fetch('/api/documents', { method: 'POST', headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {}, body: form });
+      if (response.status === 401) { clearAuthAndRedirect(); return new Promise(function () {}); }
       let data = null;
       try { data = await response.json(); } catch (error) { data = null; }
       if (!data) throw new Error('The server answered with status ' + response.status + '.');
@@ -1044,10 +1137,15 @@
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({ question: question, mode: state.mode, history: history, doc_ids: attachments.length ? attachments : null }),
         signal: controller.signal
       });
+
+      if (response.status === 401) {
+        clearAuthAndRedirect();
+        return new Promise(function () {});
+      }
 
       if (!response.ok) {
         let detail = 'The server answered with status ' + response.status + '.';
@@ -1163,7 +1261,7 @@
     thread.messages = state.messages.slice(-24).map(cleanThreadMessage);
     thread.updatedAt = Date.now();
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ activeThreadId: state.currentThreadId, threads: state.threads }));
+      window.localStorage.setItem(threadsStorageKey(), JSON.stringify({ activeThreadId: state.currentThreadId, threads: state.threads }));
     } catch (error) { /* ignore storage errors */ }
     renderThreads();
   }
@@ -1280,7 +1378,7 @@
 
   function restoreThread() {
     try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const raw = window.localStorage.getItem(threadsStorageKey());
       if (!raw) return;
       const data = JSON.parse(raw);
       if (data && Array.isArray(data.threads) && data.threads.length) {
@@ -1327,6 +1425,7 @@
     el.deskTitle = $('#deskTitle');
     el.modeSwitch = $('#modeSwitch');
     el.newChatBtn = $('#newChatBtn');
+    el.logoutBtn = $('#logoutBtn');
     el.openEvidence = $('#openEvidence');
     el.evidenceCount = $('#evidenceCount');
     el.chatScroll = $('#chatScroll');
@@ -1365,6 +1464,11 @@
   }
 
   function bindEvents() {
+    if (el.logoutBtn) {
+      el.logoutBtn.addEventListener('click', function () {
+        clearAuthAndRedirect();
+      });
+    }
     // Library + upload
     el.addFilesBtn.addEventListener('click', pickFiles);
     el.dropzone.addEventListener('click', pickFiles);
@@ -1649,11 +1753,32 @@
       .trim();
   }
 
+  const READ_VOICE_HINTS = ['female', 'woman', 'samantha', 'victoria', 'karen', 'moira', 'tessa', 'fiona', 'veena', 'zira', 'hazel', 'susan', 'linda', 'heather', 'allison', 'ava', 'serena', 'kate', 'emily', 'salli', 'joanna', 'ivy', 'kendra', 'kimberly', 'amy', 'emma', 'olivia', 'sophia', 'isabella', 'aria', 'jenny', 'libby', 'sonia', 'natasha', 'claire', 'leah', 'rachel', 'sarah', 'lisa', 'nicole', 'michelle'];
+
+  function pickReadVoice() {
+    if (!window.speechSynthesis) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    if (!voices.length) return null;
+    for (let i = 0; i < READ_VOICE_HINTS.length; i++) {
+      const hint = READ_VOICE_HINTS[i];
+      const match = voices.find(function (v) {
+        return v.name && v.name.toLowerCase().indexOf(hint) !== -1 && (!v.lang || v.lang.toLowerCase().indexOf('en') === 0);
+      });
+      if (match) return match;
+    }
+    const female = voices.find(function (v) { return v.name && /female/i.test(v.name); });
+    if (female) return female;
+    return voices.find(function (v) { return v.lang && v.lang.toLowerCase().indexOf('en') === 0; }) || voices[0];
+  }
+
   function speakText(text) {
     if (!window.speechSynthesis) return;
     const utterance = new SpeechSynthesisUtterance(stripMarkdown(text));
-    utterance.rate = 1;
-    utterance.pitch = 1;
+    const voice = pickReadVoice();
+    if (voice) utterance.voice = voice;
+    utterance.rate = 1.1;
+    utterance.pitch = 0.85;
+    utterance.volume = 1;
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(utterance);
   }
@@ -1666,9 +1791,12 @@
 
   function openLightbox(src) {
     if (!el.lightbox || !el.lightboxImage) return;
-    el.lightboxImage.src = src;
+    el.lightboxImage.src = '';
     el.lightbox.hidden = false;
     document.body.classList.add('lightbox-open');
+    fetchImageObjectUrl(src).then(function (objectUrl) {
+      if (el.lightboxImage) el.lightboxImage.src = objectUrl;
+    }).catch(function () { /* leave empty on failure */ });
   }
 
   function closeLightbox() {
@@ -1817,11 +1945,13 @@
     autoGrow();
     scrollToBottom(false);
 
-    try {
-      await Promise.all([refreshStatus(), refreshLibrary(), refreshSuggestions()]);
-    } catch (error) {
-      console.error(error);
-      showToast('Could not load your library. Check that the server is running.', 'error');
+    if (state.token) {
+      try {
+        await Promise.all([refreshStatus(), refreshLibrary(), refreshSuggestions()]);
+      } catch (error) {
+        console.error(error);
+        showToast('Could not load your library. Check that the server is running.', 'error');
+      }
     }
     state.ready = true;
     renderEmpty();

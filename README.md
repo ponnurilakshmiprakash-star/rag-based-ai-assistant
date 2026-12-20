@@ -288,6 +288,20 @@ without it, retrieval is keyword-only. If the embedding API starts returning
 > (non-commercial). Replace it with a paid Jina key (or another provider)
 > before a public or commercial launch.
 
+### Authentication & rate limiting (Vercel)
+
+In production (Vercel), authentication is mandatory. Set these in the Vercel
+dashboard:
+
+- `AUTH_SECRET` — long random string (required; startup fails without it).
+- `DAILY_MESSAGE_LIMIT` — free messages per user per day (default 20).
+- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` — Upstash Redis REST
+  credentials. When set, per-user daily limits enforce and fail closed (HTTP 503)
+  if Upstash is unreachable. When unset, rate limiting is disabled (dev mode).
+
+Also set `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, and optionally
+`EMBEDDING_API_KEY`.
+
 ### Docker notes
 
 The Docker image installs `requirements-full.txt`, so it uses the full store

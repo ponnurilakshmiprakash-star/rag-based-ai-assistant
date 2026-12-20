@@ -11,13 +11,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .config import ROOT_DIR, settings
+from .auth import AUTH_SECRET, _require_secret, authenticate, check_auth_rate_limit, check_rate_limit, create_user, is_production, issue_token, require_user, upstash_configured
 from .rag.assistant import RAGAssistant
 from .rag.store import IngestError, RAGStore
 
@@ -47,6 +48,10 @@ def get_assistant() -> RAGAssistant:
 async def lifespan(_: FastAPI):
     global store, assistant
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if is_production() and not AUTH_SECRET:
+        raise RuntimeError("AUTH_SECRET is required in production. Set it in the environment.")
+    if is_production() and not upstash_configured():
+        raise RuntimeError("UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are required in production.")
     store = RAGStore(settings)
     assistant = RAGAssistant(settings)
     try:
@@ -118,9 +123,21 @@ class ChatRequest(BaseModel):
     doc_ids: list[str] | None = Field(default=None, max_length=100)
 
 
+class AuthRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    password: str = Field(min_length=6, max_length=128)
+
+
 # --------------------------------------------------------------------- helpers
 def sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def cited_ids(answer: str, max_source: int) -> list[int]:
@@ -235,7 +252,7 @@ async def status() -> dict[str, Any]:
 
 
 @application.get("/api/documents")
-async def list_documents() -> dict[str, Any]:
+async def list_documents(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
     documents = await run_in_threadpool(rag_store.list_documents)
     return {
@@ -246,7 +263,7 @@ async def list_documents() -> dict[str, Any]:
 
 
 @application.post("/api/documents")
-async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
+async def upload_documents(files: list[UploadFile] = File(...), user: dict[str, Any] = Depends(require_user)) -> JSONResponse:
     rag_store = get_store()
     if not files:
         raise HTTPException(status_code=400, detail="Choose at least one PDF to upload.")
@@ -291,7 +308,7 @@ async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
 
 
 @application.post("/api/sample")
-async def add_sample_document() -> dict[str, Any]:
+async def add_sample_document(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     """Add the bundled demo guide with one click from the empty desk."""
     rag_store = get_store()
     if not SAMPLE_PDF.is_file():
@@ -304,7 +321,7 @@ async def add_sample_document() -> dict[str, Any]:
 
 
 @application.delete("/api/documents/{doc_id}")
-async def delete_document(doc_id: str) -> dict[str, Any]:
+async def delete_document(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
     deleted = await run_in_threadpool(rag_store.delete_document, doc_id)
     if not deleted:
@@ -313,7 +330,7 @@ async def delete_document(doc_id: str) -> dict[str, Any]:
 
 
 @application.get("/api/images/{doc_id}")
-async def get_image(doc_id: str) -> FileResponse:
+async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -> FileResponse:
     rag_store = get_store()
     path = rag_store.data_dir / "uploads" / f"{doc_id}.jpg"
     if not path.is_file():
@@ -322,7 +339,9 @@ async def get_image(doc_id: str) -> FileResponse:
 
 
 @application.post("/api/transcribe")
-async def transcribe_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+async def transcribe_audio(file: UploadFile | None = File(None), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    if file is None:
+        raise HTTPException(status_code=422, detail="A file is required.")
     rag_assistant = get_assistant()
     if not settings.llm_transcribe_model or not settings.llm_api_key:
         raise HTTPException(status_code=501, detail="Voice transcription is not configured on this server.")
@@ -360,14 +379,40 @@ async def transcribe_audio(file: UploadFile = File(...)) -> dict[str, Any]:
 
 
 @application.get("/api/suggestions")
-async def suggestions() -> dict[str, Any]:
+async def suggestions(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rag_store = get_store()
     prompts = await run_in_threadpool(rag_store.suggestions)
     return {"suggestions": prompts}
 
 
+@application.post("/api/auth/signup")
+async def signup(payload: AuthRequest, request: Request) -> dict[str, Any]:
+    _require_secret()
+    ip = client_ip(request)
+    check_auth_rate_limit(f"signup:{ip}")
+    check_auth_rate_limit(f"signup:{payload.username.strip().lower()}")
+    user_id = create_user(payload.username.strip(), payload.password)
+    return {"token": issue_token(payload.username.strip(), user_id), "username": payload.username.strip()}
+
+
+@application.post("/api/auth/login")
+async def login(payload: AuthRequest, request: Request) -> dict[str, Any]:
+    _require_secret()
+    ip = client_ip(request)
+    check_auth_rate_limit(f"login:{ip}")
+    check_auth_rate_limit(f"login:{payload.username.strip().lower()}")
+    user_id = authenticate(payload.username.strip(), payload.password)
+    return {"token": issue_token(payload.username.strip(), user_id), "username": payload.username.strip()}
+
+
+@application.get("/api/auth/me")
+async def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return {"id": user["id"], "username": user["username"]}
+
+
 @application.post("/api/chat")
-async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
+async def chat(payload: ChatRequest, request: Request, user: dict[str, Any] = Depends(require_user)) -> StreamingResponse:
+    check_rate_limit(user["id"])
     return StreamingResponse(
         stream_chat(payload, request),
         media_type="text/event-stream",
@@ -386,7 +431,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
     history = [{"role": turn.role, "content": turn.content} for turn in payload.history[-8:]]
 
     counts = await run_in_threadpool(rag_store.stats)
-    if counts["documents"] == 0:
+    if counts["documents"] == 0 and not rag_assistant.configured:
         yield sse(
             {
                 "type": "meta",
@@ -416,6 +461,10 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
         return
 
     mode = "llm" if rag_assistant.configured else "extractive"
+    # Only treat retrieved passages as usable evidence when they actually match
+    # the question. General questions (low/no grounding) are answered from the
+    # model's own knowledge without citations.
+    llm_sources = sources if confidence.get("level") in {"high", "medium"} else []
     yield sse(
         {
             "type": "meta",
@@ -427,10 +476,10 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
         }
     )
 
-    if not sources:
+    if not sources and not rag_assistant.configured:
         message = (
-            "I couldn't find anything in your documents that relates to that question. "
-            "Try different words, ask about a specific term, or add a PDF that covers the topic."
+            "I couldn't find anything in your documents that relates to that question, "
+            "and no answer model is connected. Add a PDF or configure an LLM."
         )
         async for piece in stream_words(message):
             yield sse({"type": "token", "text": piece})
@@ -440,7 +489,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
     if rag_assistant.configured:
         answer_parts: list[str] = []
         try:
-            async for delta in rag_assistant.stream_answer(question, sources, payload.mode, history):
+            async for delta in rag_assistant.stream_answer(question, llm_sources, payload.mode, history):
                 if await request.is_disconnected():
                     return
                 if not delta:
@@ -454,7 +503,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
                 {
                     "type": "done",
                     "answer": answer,
-                    "cited": cited_ids(answer, len(sources)),
+                    "cited": cited_ids(answer, len(llm_sources)),
                     "mode": "llm",
                 }
             )
@@ -469,7 +518,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
                     {
                         "type": "done",
                         "answer": partial,
-                        "cited": cited_ids(partial, len(sources)),
+                        "cited": cited_ids(partial, len(llm_sources)),
                         "mode": "llm",
                         "warning": "The answer stream stopped early. Check the model connection and try again.",
                     }
@@ -477,7 +526,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
                 return
             yield sse({"type": "notice", "message": friendly_llm_error(exc)})
 
-    fallback = rag_assistant.extractive_answer(question, sources)
+    fallback = rag_assistant.extractive_answer(question, llm_sources)
     async for piece in stream_words(fallback):
         if await request.is_disconnected():
             return
@@ -486,7 +535,7 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
         {
             "type": "done",
             "answer": fallback,
-            "cited": cited_ids(fallback, len(sources)),
+            "cited": cited_ids(fallback, len(llm_sources)),
             "mode": "extractive" if not rag_assistant.configured else "extractive-fallback",
         }
     )
@@ -496,6 +545,11 @@ async def stream_chat(payload: ChatRequest, request: Request) -> AsyncIterator[s
 @application.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@application.get("/login")
+async def login_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "login.html")
 
 
 application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
