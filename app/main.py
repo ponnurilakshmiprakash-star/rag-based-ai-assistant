@@ -361,7 +361,7 @@ async def get_image(doc_id: str, user: dict[str, Any] = Depends(require_user)) -
 @application.get("/api/tts")
 async def text_to_speech(text: str, user: dict[str, Any] = Depends(require_user)) -> Response:
     """Generate read-aloud audio with a female voice."""
-    text = (text or "").strip()[:1000]
+    text = (text or "").strip()[:900]
     if not text:
         raise HTTPException(status_code=400, detail="Text is required.")
 
@@ -371,8 +371,8 @@ async def text_to_speech(text: str, user: dict[str, Any] = Depends(require_user)
         communicate = edge_tts.Communicate(
             text,
             "en-US-AriaNeural",
-            rate="+10%",
-            pitch="+5Hz",
+            rate="+5%",
+            pitch="+2Hz",
         )
         audio = bytearray()
         async for chunk in communicate.stream():

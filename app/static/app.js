@@ -1800,7 +1800,7 @@
       try { currentReadAudio.pause(); } catch (error) { /* ignore */ }
       currentReadAudio = null;
     }
-    const url = '/api/tts?text=' + encodeURIComponent(spoken.slice(0, 1000));
+    const url = '/api/tts?text=' + encodeURIComponent(spoken.slice(0, 900));
     fetch(url, { headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {} })
       .then(function (response) {
         if (!response.ok) throw new Error('tts failed');
